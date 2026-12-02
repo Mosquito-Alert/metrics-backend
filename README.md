@@ -6,7 +6,7 @@
 
 This is the backend component of the metrics project. This project aims to show different metrics concerning the Mosquito Alert project, such as providing a map that that displays bite index anomalies.
 
-**Live Server**: [https://metrics.mosquitoalert.com/v2/](https://metrics.mosquitoalert.com/v2/)
+**Live Server**: [https://metrics.mosquitoalert.com/api/v2/](https://metrics.mosquitoalert.com/api/v2/)
 
 **Project Website**: [https://mosquitoalert.com](https://mosquitoalert.com)
 
@@ -42,7 +42,7 @@ Mosquito Alert harnesses the power of citizen scientists and modern technology t
 
 - Receives and processes mosquito related metrics
 - Generate rasterized geospatial data
-- Handles geospatial data processing with PostGIS
+- Handles geospatial data processing with H3 and ClickHouse
 - Implements robust authentication and authorization
 
 ## 🚀 Getting Started
@@ -111,8 +111,8 @@ make restart
 
 Access the application:
 
-- **API**: http://localhost:8000/v2/
-- **Admin**: http://localhost:8000/admin/
+- **API**: http://localhost:8000/api/v2/
+- **Admin**: http://localhost:8000/api/v2/admin/
 
 #### Available Commands
 
@@ -306,12 +306,12 @@ docker exec -i <olap-container> clickhouse-client --user <user> --password '<pas
 
 The API uses drf-spectacular for automatic OpenAPI schema generation:
 
-- **ReDoc**: http://localhost:8000/v2/
-- **OpenAPI Schema**: http://localhost:8000/v2/schema/openapi.yml
+- **ReDoc**: http://localhost:8000/api/v2/
+- **OpenAPI Schema**: http://localhost:8000/api/v2/schema/openapi.yml
 
-The schema server URL includes `/v2`, while schema paths, tags, and operation IDs
+The schema server URL includes `/api/v2`, while schema paths, tags, and operation IDs
 exclude the version prefix. For example, the metrics list link in ReDoc is
-`http://localhost:8000/v2/#tag/metrics/operation/metrics_list`.
+`http://localhost:8000/api/v2/#tag/metrics/operation/metrics_list`.
 
 ### Official SDKs
 
@@ -333,27 +333,30 @@ The project uses pytest for testing with Django integration.
 
 ```bash
 # Using Docker
-docker compose -f docker-compose-local.yml run --rm django pytest
+docker compose -f docker-compose.local.yml up -d olap
+docker compose -f docker-compose.local.yml run --rm -e DEBUG=False -e DJANGO_SETTINGS_MODULE=project.settings.test api pytest
 
 # Or with the shell
 make shell
+export DEBUG=False DJANGO_SETTINGS_MODULE=project.settings.test
 pytest
 
 # Run with coverage
 pytest --cov=. --cov-report=html
 
 # Run specific test file
-pytest api/tests/test_views.py
+pytest src/metrics/tests/test_api.py
 
 # Run specific test
-pytest api/tests/test_views.py::TestReportViewSet::test_create_report
+pytest src/metrics/tests/test_models.py -k test_duplicate_key
 ```
 
 ### Test Configuration
 
 Tests are configured in `pytest.ini`:
 
-- Uses `config.settings.local` for testing
+- Uses `project.settings.test` for testing
+- In the containers, override `DEBUG` and `DJANGO_SETTINGS_MODULE` as above, since the container environment takes precedence over `pytest.ini`
 - Database reuse enabled (`--reuse-db`)
 
 ## 🤝 Contributing

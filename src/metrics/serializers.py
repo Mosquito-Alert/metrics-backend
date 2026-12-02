@@ -35,7 +35,8 @@ class MetricSerializer(ModelSerializer):
     def to_representation(self, instance):
         ret = super().to_representation(instance)
         ret['time_dimension_step'] = [
-            x.name.lower() for x in models.Metric.TimeDimensionStepType
+            x.name.lower()
+            for x in models.Metric.TimeDimensionStepType if x.value == instance.time_dimension_step
         ][0]
         return ret
 
@@ -214,7 +215,7 @@ class MetricFileSerializer(Serializer):
         except KeyError:
             raise ValidationError(
                 f"Invalid metric type in filename: {metric_type}. Accepted values are: "
-                f"{', '.join(models.MetricTimeDimension.MetricValueType._value2member_map_.keys())}")
+                f"{', '.join(x.lower() for x in models.MetricTimeDimension.MetricValueType.names)}")
         # Only observed data (e.g. reanalysis) can't be in the future
         if metric_type.lower() != 'forecast' and parsed_datetime > datetime.now(timezone.utc):
             raise ValidationError('Date cannot be in the future.')

@@ -1,5 +1,6 @@
 import h3
 import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
 from rest_framework import status
 
@@ -393,3 +394,24 @@ class TestMetricSpatialDimensionRetrieveView:
 #     Test suite for creating MetricValue instances in bulk.
 #     """
 #     # TODO: Should I test this? Or maybe check first if the endpoint works for 3 million records?
+
+
+@pytest.mark.django_db
+def test_metric_detail_time_dimension_step(metrics):
+    """
+    The time dimension step must match the one of each metric.
+    """
+    daily, hourly = metrics
+    assert serializers.MetricSerializer(daily).data['time_dimension_step'] == 'daily'
+    assert serializers.MetricSerializer(hourly).data['time_dimension_step'] == 'hourly'
+
+
+@pytest.mark.django_db
+def test_metric_file_invalid_type(metrics):
+    """
+    An invalid type in the filename must be a validation error.
+    """
+    file = SimpleUploadedFile('invalid_2025-01-01.csv', b'h3_index,value\n', content_type='text/csv')
+    serializer = serializers.MetricFileSerializer(data={'file': file}, context={'id': metrics[0].id})
+    assert not serializer.is_valid()
+    assert 'reanalysis, forecast' in str(serializer.errors['file'][0])

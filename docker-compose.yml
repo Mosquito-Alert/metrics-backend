@@ -68,7 +68,7 @@ services:
         condition: service_started
       createbuckets:
         condition: service_completed_successfully
-    command: /scripts/start
+    command: /scripts/start_prod
 
   worker:
     <<: *api

@@ -4,6 +4,7 @@ from typing import Optional, TypedDict
 
 import h3
 from django.contrib.postgres.fields import ArrayField
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
 from django.db import IntegrityError, models
 from clickhouse_backend import models as clickhouse_models
@@ -12,7 +13,8 @@ from django_lifecycle import BEFORE_UPDATE, LifecycleModelMixin, hook
 from django_lifecycle.conditions import WhenFieldHasChanged
 from rest_framework.fields import MaxValueValidator, MinValueValidator
 
-from src.metrics.managers import MetricValueManager
+from src.metrics.managers import MetricGroupManager, MetricManager, MetricValueManager
+from src.metrics.querysets import KEY_SEPARATOR
 from src.utils.database_features import RealField
 from src.utils.datetime import clean_time_field
 
@@ -49,6 +51,8 @@ class MetricGroup(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    objects = MetricGroupManager()
+
     class Meta:
         ordering = ['name']
         verbose_name = _('Metric Group')
@@ -56,6 +60,9 @@ class MetricGroup(models.Model):
 
     def __str__(self):
         return self.name
+
+    def natural_key(self):
+        return (self.code,)
 
 
 class Metric(models.Model):
@@ -95,15 +102,27 @@ class Metric(models.Model):
     )
     name = models.CharField(
         max_length=255,
-        unique=True, null=False, blank=False,
+        null=False, blank=False,
         verbose_name=_('Name'),
-        help_text=_('The name of the metric.')
+        help_text=_('The name of the metric. Unique within its group.')
     )
     code = models.SlugField(
         max_length=32,
-        unique=True, null=False, blank=False,
+        null=False, blank=False,
         verbose_name=_('Code'),
-        help_text=_('The code of the metric, used for identification purposes. Example: bites.'),
+        help_text=_('The code of the metric, used for identification purposes. Unique within its group. '
+                    'Example: aedes_albopictus.'),
+    )
+    description = models.TextField(
+        null=False, blank=True, default='',
+        verbose_name=_('Description'),
+        help_text=_('The description of the metric.')
+    )
+    unit = models.CharField(
+        max_length=64,
+        null=False, blank=True, default='',
+        verbose_name=_('Unit'),
+        help_text=_('The unit of the values. Example: probability, participants. Empty if dimensionless.')
     )
     time_dimension_step = models.PositiveSmallIntegerField(
         choices=TimeDimensionStepType.choices,
@@ -156,8 +175,32 @@ class Metric(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    # Fields that define how the stored values are interpreted. They cannot change once the metric has data.
+    LOCKED_FIELDS_WITH_DATA = ('h3_resolution', 'time_dimension_step', 'spatial_coverage')
+
+    objects = MetricManager()
+
     class Meta:
         constraints = [
+            # A NULL group counts as a value, so codes and names are also unique among ungrouped metrics.
+            models.UniqueConstraint(
+                fields=['group', 'code'],
+                nulls_distinct=False,
+                name='metric_unique_group_code',
+                violation_error_message=_('A metric with this code already exists in this group.'),
+            ),
+            models.UniqueConstraint(
+                fields=['group', 'name'],
+                nulls_distinct=False,
+                name='metric_unique_group_name',
+                violation_error_message=_('A metric with this name already exists in this group.'),
+            ),
+            models.CheckConstraint(
+                # Reserved, since rasters are stored in "<storage path>/rasters/"
+                condition=~models.Q(code='rasters'),
+                name='metric_code_not_reserved',
+                violation_error_message=_('The code "rasters" is reserved.'),
+            ),
             models.CheckConstraint(
                 # 2 is SpatialCoverage.SPARSE (not reachable from here)
                 condition=models.Q(fill_value__isnull=True) | models.Q(spatial_coverage=2),
@@ -181,6 +224,51 @@ class Metric(models.Model):
 
     def __str__(self):
         return self.name
+
+    def natural_key(self):
+        return (self.group.code if self.group_id else None, self.code)
+    natural_key.dependencies = ['metrics.metricgroup']
+
+    @property
+    def key(self) -> str:
+        """
+        Identifies the metric across groups: "<group code>.<code>", or "<code>" if the metric has no group.
+        """
+        if self.group_id is None:
+            return self.code
+        return f"{self.group.code}{KEY_SEPARATOR}{self.code}"
+
+    @property
+    def storage_path(self) -> str:
+        """
+        The folder of the metric files in the S3 bucket: "<group code>/<code>", or "<code>" without group.
+        """
+        if self.group_id is None:
+            return self.code
+        return f"{self.group.code}/{self.code}"
+
+    def has_data(self) -> bool:
+        return self.pk is not None and self.time_dimensions.exists()
+
+    def _check_locked_fields(self):
+        if self._state.adding or self.pk is None:
+            return
+        stored = Metric.objects.filter(pk=self.pk).values(*self.LOCKED_FIELDS_WITH_DATA).first()
+        if stored is None:
+            return
+        changed = [field for field, value in stored.items() if getattr(self, field) != value]
+        if changed and self.has_data():
+            raise DjangoValidationError({
+                field: _('It cannot be changed once the metric has data.') for field in changed
+            })
+
+    def clean(self):
+        super().clean()
+        self._check_locked_fields()
+
+    def save(self, *args, **kwargs):
+        self._check_locked_fields()
+        super().save(*args, **kwargs)
 
 
 class PredictorConfig(models.Model):

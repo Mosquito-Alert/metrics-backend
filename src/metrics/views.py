@@ -34,7 +34,7 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
     """
     ViewSet for Metric model.
     """
-    queryset = Metric.objects.all()
+    queryset = Metric.objects.select_related('group')
     serializer_class = serializers.MetricSerializer
     permission_classes = [AllowAny]
     filterset_class = filters.MetricFilter

@@ -23,14 +23,15 @@ class MetricGroupAdmin(admin.ModelAdmin):
 
 @admin.register(Metric)
 class MetricAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name', 'code', 'group', 'is_predictable', 'h3_resolution', 'time_dimension_step')
-    search_fields = ('name', 'code')
+    list_display = ('id', 'name', 'key', 'group', 'is_predictable', 'h3_resolution', 'time_dimension_step')
+    search_fields = ('name', 'code', 'group__code')
+    list_select_related = ('group',)
     list_filter = ('group', 'is_predictable', 'h3_resolution')
     ordering = ['-created_at']
     readonly_fields = ['created_at', 'updated_at']
     fieldsets = (
         (_('General'), {
-            'fields': ['name', 'code', 'group', 'time_dimension_step', 'is_predictable', 'h3_resolution']
+            'fields': ['group', 'name', 'code', 'description', 'unit', 'time_dimension_step', 'is_predictable', 'h3_resolution']
         }),
         (_('Spatial behaviour'), {
             'fields': ['spatial_coverage', 'fill_value', 'spatial_aggregation', 'is_rasterized']

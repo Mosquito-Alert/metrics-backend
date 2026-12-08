@@ -64,7 +64,7 @@ class TestMetricGroup:
         metric = create_metric(group=group)
         expected = {
             'id': group.id, 'name': 'RM0', 'code': 'rm0', 'description': 'By species',
-            'metrics': [{'id': metric.id, 'name': 'Effort', 'code': 'effort', 'group': group.id}],
+            'metrics': [{'id': metric.id, 'name': 'Effort', 'code': 'effort', 'key': 'rm0.effort', 'group': group.id}],
         }
         assert client.get(GROUPS_URL).json()['results'] == [expected]
         assert client.get(reverse('metrics:metric-groups-detail', args=[group.id])).json() == expected
@@ -220,3 +220,150 @@ class TestAggregation:
         ingest(metric, tmp_path, [f'{utils.h3_index1},9'], time=utils.time2)
         before = (utils.time1 + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
         assert [x['value'] for x in aggregate(client, metric, time_before=before)['values']] == pytest.approx([0.7])
+
+
+@pytest.mark.django_db
+class TestMetricKeys:
+    @pytest.fixture
+    def rm0(self):
+        return models.MetricGroup.objects.create(name='RM0', code='rm0')
+
+    def test_code_and_name_unique_per_group(self, rm0):
+        other = models.MetricGroup.objects.create(name='Bites', code='bites')
+        create_metric(group=rm0, code='albopictus', name='Aedes albopictus')
+        # Same code and name in another group, and without group
+        create_metric(group=other, code='albopictus', name='Aedes albopictus')
+        create_metric(code='albopictus', name='Aedes albopictus')
+        for kwargs in [{'group': rm0}, {'group': None}]:
+            with pytest.raises(IntegrityError), transaction.atomic():
+                create_metric(code='albopictus', name='Other', **kwargs)
+            with pytest.raises(IntegrityError), transaction.atomic():
+                create_metric(code='other', name='Aedes albopictus', **kwargs)
+        with pytest.raises(DjangoValidationError):
+            models.Metric(group=rm0, code='albopictus', name='X', is_predictable=False).full_clean()
+
+    def test_reserved_code(self):
+        with pytest.raises(IntegrityError), transaction.atomic():
+            create_metric(code='rasters')
+
+    def test_key_and_storage_path(self, rm0):
+        grouped = create_metric(group=rm0, code='albopictus')
+        ungrouped = create_metric(code='bites', name='Bites')
+        assert (grouped.key, grouped.storage_path) == ('rm0.albopictus', 'rm0/albopictus')
+        assert (ungrouped.key, ungrouped.storage_path) == ('bites', 'bites')
+
+    def test_get_by_key(self, rm0):
+        grouped = create_metric(group=rm0, code='albopictus')
+        ungrouped = create_metric(code='albopictus', name='Ungrouped')
+        assert models.Metric.objects.get_by_key('rm0.albopictus') == grouped
+        assert models.Metric.objects.get_by_key('albopictus') == ungrouped
+        for key in ['rm0', 'other.albopictus', 'a.rm0.albopictus']:
+            with pytest.raises(models.Metric.DoesNotExist):
+                models.Metric.objects.get_by_key(key)
+
+    def test_natural_keys(self, rm0):
+        grouped = create_metric(group=rm0, code='albopictus')
+        ungrouped = create_metric(code='bites', name='Bites')
+        assert rm0.natural_key() == ('rm0',)
+        assert models.MetricGroup.objects.get_by_natural_key('rm0') == rm0
+        for metric in (grouped, ungrouped):
+            assert models.Metric.objects.get_by_natural_key(*metric.natural_key()) == metric
+
+    def test_api_key_description_unit_and_filters(self, client, rm0):
+        grouped = create_metric(group=rm0, code='albopictus', description='R0 of Ae. albopictus', unit='')
+        create_metric(code='albopictus', name='Ungrouped', unit='participants')
+        data = client.get(reverse('metrics:metrics-detail', args=[grouped.id])).json()
+        assert (data['key'], data['description'], data['unit']) == ('rm0.albopictus', 'R0 of Ae. albopictus', '')
+
+        def ids(**params):
+            return [x['id'] for x in client.get(METRICS_URL, params).json()['results']]
+        assert ids(key='rm0.albopictus') == [grouped.id]
+        assert ids(group_code='rm0', code='albopictus') == [grouped.id]
+        assert len(ids(code='albopictus')) == 2
+        assert ids(key='nope.albopictus') == []
+
+    def test_metric_list_number_of_queries(self, client, rm0, django_assert_num_queries):
+        create_metric(group=rm0, code='a', name='A')
+        create_metric(group=models.MetricGroup.objects.create(name='B', code='b'), code='b', name='B')
+        # Count and results (with their groups)
+        with django_assert_num_queries(2):
+            keys = [x['key'] for x in client.get(METRICS_URL).json()['results']]
+        assert sorted(keys) == ['b.b', 'rm0.a']
+
+
+@pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
+class TestLockedFields:
+    @pytest.mark.parametrize('field, value', [
+        ('h3_resolution', 7),
+        ('time_dimension_step', models.Metric.TimeDimensionStepType.HOURLY),
+        ('spatial_coverage', Coverage.SPARSE),
+    ])
+    def test_locked_once_there_is_data(self, field, value):
+        metric = create_metric()
+        setattr(metric, field, value)
+        metric.save()  # No data yet
+
+        metric = models.Metric.objects.get(pk=metric.pk)
+        models.MetricTimeDimension.objects.create(
+            metric=metric, time=utils.time1, type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+        setattr(metric, field, getattr(models.Metric, field).field.default)
+        with pytest.raises(DjangoValidationError) as error:
+            metric.full_clean()
+        assert field in error.value.message_dict
+        with pytest.raises(DjangoValidationError):
+            metric.save()
+
+    def test_other_fields_can_change_with_data(self):
+        metric = create_metric()
+        models.MetricTimeDimension.objects.create(
+            metric=metric, time=utils.time1, type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+        metric.group = models.MetricGroup.objects.create(name='RM0', code='rm0')
+        metric.code, metric.unit, metric.is_rasterized = 'albopictus', 'probability', False
+        metric.full_clean()
+        metric.save()
+
+
+@pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
+class TestRejectedUploadKeepsData:
+    @pytest.mark.parametrize('metric_kwargs, rows', [
+        ({}, [f'{CELLS[0]},1']),  # Full metric with a missing cell
+        ({'spatial_coverage': Coverage.SPARSE}, ['nothex,1']),
+        ({'spatial_coverage': Coverage.SPARSE}, []),  # Empty file
+    ])
+    def test_rejected_reupload(self, tmp_path, metric_kwargs, rows):
+        metric = create_metric(**metric_kwargs)
+        if not metric_kwargs:
+            for cell in CELLS[:2]:
+                models.MetricSpatialDimension.objects.create(metric=metric, h3_index=cell)
+        ingest(metric, tmp_path, [f'{CELLS[0]},1', f'{CELLS[1]},2'])
+
+        with pytest.raises(ValidationError):
+            ingest(metric, tmp_path, rows)
+
+        values = models.MetricValue.objects.filter(metric_id=metric.id)
+        assert sorted(x.value for x in values) == [1, 2]
+        assert models.MetricTimeDimension.objects.get(metric=metric).total_cells == 2
+
+    def test_rejected_type_change(self, tmp_path):
+        metric = create_metric(spatial_coverage=Coverage.SPARSE)
+        ingest(metric, tmp_path, [f'{CELLS[0]},1'])
+        path = tmp_path / 'values.csv'
+        path.write_text(f'h3_index,value\n{CELLS[0]},5\n')
+        with pytest.raises(ValidationError):
+            tasks.create_metric_values(
+                file_path=str(path), time=utils.time1,
+                type=models.MetricTimeDimension.MetricValueType.FORECAST, metric_id=metric.id)
+        assert [x.value for x in models.MetricValue.objects.filter(metric_id=metric.id)] == [1]
+
+
+@pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
+def test_raster_storage_path(tmp_path, settings):
+    group = models.MetricGroup.objects.create(name='RM0', code='rm0')
+    metric = create_metric(group=group, code='albopictus')
+    time_dimension = models.MetricTimeDimension.objects.create(
+        metric=metric, time=utils.time1, type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+    with patch.object(tasks.models.MetricValue.objects, 'filter') as values, \
+            patch.object(tasks, 's3_client') as s3, patch.dict('os.environ', {'SHARED_TEMP_DIR': str(tmp_path)}):
+        values.return_value.values.return_value.iterator.return_value = [{'h3_index': CENTER, 'value': 1.0}]
+        tasks.rasterize_cells_for_time_dimension(time_dimension.id)
+    assert s3.upload_file.call_args.args[2] == 'rm0/albopictus/rasters/2025-01-01T00:00.tiff'

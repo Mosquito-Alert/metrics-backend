@@ -41,18 +41,81 @@ def validate_sparse_cells(df: pd.DataFrame, metric: models.Metric):
         raise ValidationError({"duplicated_h3_index": list(duplicated)})
 
 
+def read_metric_file(file_path: str) -> pd.DataFrame:
+    """
+    Reads the CSV of an upload, with the columns h3_index and value.
+    """
+    try:
+        df = pd.read_csv(file_path, usecols=["h3_index", "value"], dtype={"h3_index": str})
+    except Exception as e:
+        raise ValidationError(f"Error reading CSV: {str(e)}")
+
+    if df.empty:
+        raise ValidationError("The uploaded CSV file is empty — no rows found.")
+    return df[["h3_index", "value"]]
+
+
+def validate_full_cells(h3_set: set, metric: models.Metric):
+    """
+    Validates that the cells of a full metric are exactly its spatial dimensions.
+    """
+    db_h3 = set(
+        models.MetricSpatialDimension.objects
+        .filter(metric=metric)
+        .values_list('h3_index', flat=True)
+        .iterator(chunk_size=100000)
+    )
+    if not db_h3:
+        raise ValidationError("No spatial dimensions found in DB for this metric.")
+    if h3_set != db_h3:
+        raise ValidationError({
+            "missing_in_db": list(h3_set - db_h3),
+            "extra_in_db": list(db_h3 - h3_set),
+        })
+
+
 @shared_task
 def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     """
-    Creates metric values from a given file.
+    Creates (or replaces) the metric values of a time from a given file.
+    The whole file is validated before the stored values of that time are touched, so a rejected upload keeps them.
     """
-    metric = models.Metric.objects.get(id=metric_id)
+    metric = models.Metric.objects.select_related('group').get(id=metric_id)
+    is_sparse = metric.spatial_coverage == models.Metric.SpatialCoverage.SPARSE
 
-    h3_set = set()
+    # --- Read and validate the file ---
+    try:
+        df = read_metric_file(file_path)
+        h3_set = set(df["h3_index"].unique())
+        if is_sparse:
+            validate_sparse_cells(df, metric)
+        else:
+            validate_full_cells(h3_set, metric)
 
+        metrics_to_create = []
+        for h3_index, value in df.itertuples(index=False, name=None):
+            obj = models.MetricValue(
+                metric_id=metric.id,
+                time=time,
+                h3_index=h3_index,
+                value=value if pd.notna(value) else None,
+            )
+            obj.clean(metric, bulk=True)
+            metrics_to_create.append(obj)
+    finally:
+        clean_file(file_path)
+
+    print(f"Prepared {len(metrics_to_create)} MetricValue objects for bulk creation, for {time}.")
+
+    if is_sparse:
+        models.MetricSpatialDimension.objects.bulk_create(
+            [models.MetricSpatialDimension(metric=metric, h3_index=h3_index) for h3_index in h3_set],
+            batch_size=2000,
+            ignore_conflicts=True
+        )
+
+    # --- Create or update the time dimension (rejects invalid type changes before deleting anything) ---
     previous_time_dimension = models.MetricTimeDimension.objects.filter(metric=metric, time=time).first()
-
-    # --- Ensure time dimension exists - --
     time_dimension, _ = models.MetricTimeDimension.objects.update_or_create(
         metric=metric,
         time=time,
@@ -61,90 +124,22 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
 
     if previous_time_dimension:
         print("Time dimension already has cells, deleting existing MetricValues for this time.")
-        models.MetricValue.objects.filter(metric_id=metric.id, time=time).delete()
+        models.MetricValue.objects.filter(metric_id=metric.id, time=time_dimension.time).delete()
         time_dimension.total_cells = 0
         time_dimension.save()
 
-    is_sparse = metric.spatial_coverage == models.Metric.SpatialCoverage.SPARSE
-
-    # --- Retrieve DB spatial dimensions ---
-    if not is_sparse:
-        db_h3 = set(
-            models.MetricSpatialDimension.objects
-            .filter(metric=metric)
-            .values_list('h3_index', flat=True)
-            .iterator(chunk_size=100000)
-        )
-        if not db_h3:
-            raise ValidationError("No spatial dimensions found in DB for this metric.")
-
-    # --- Validate CSV content and collect h3_index ---
-    try:
-        df = pd.read_csv(file_path, usecols=["h3_index", "value"], dtype={"h3_index": str})
-    except Exception as e:
-        clean_file(file_path)
-        raise ValidationError(f"Error reading CSV: {str(e)}")
-
-    required_columns = {'h3_index', 'value'}
-    if not required_columns.issubset(df.columns):
-        missing = required_columns - set(df.columns)
-        clean_file(file_path)
-        raise ValidationError(
-            f'Missing required columns: {", ".join(missing)}'
-        )
-
-    if df.empty:
-        clean_file(file_path)
-        raise ValidationError("The uploaded CSV file is empty — no rows found.")
-
-    # --- Validate h3_index consistency ---
-    h3_set = set(df["h3_index"].unique())
-    if is_sparse:
-        try:
-            validate_sparse_cells(df, metric)
-        except ValidationError:
-            clean_file(file_path)
-            raise
-        models.MetricSpatialDimension.objects.bulk_create(
-            [models.MetricSpatialDimension(metric=metric, h3_index=h3_index) for h3_index in h3_set],
-            batch_size=2000,
-            ignore_conflicts=True
-        )
-    elif h3_set != db_h3:
-        missing_in_db = h3_set - db_h3
-        extra_in_db = db_h3 - h3_set
-        clean_file(file_path)
-        raise ValidationError({
-            "missing_in_db": list(missing_in_db),
-            "extra_in_db": list(extra_in_db),
-        })
-
-    # --- Build MetricValue objects ---
-    metrics_to_create = []
-    for row in df[["h3_index", "value"]].itertuples(index=False, name=None):
-        obj = models.MetricValue(
-            metric_id=metric.id,
-            time=time_dimension.time,
-            h3_index=row[0],
-            value=row[1] if pd.notna(row[1]) else None,
-        )
-        obj.clean(metric, bulk=True)
-        metrics_to_create.append(obj)
-
-    print(f"Prepared {len(metrics_to_create)} MetricValue objects for bulk creation, for {time}.")
-
-    # --- Bulk insert for this chunk ---
+    # --- Bulk insert ---
     models.MetricValue.objects.bulk_create(
         metrics_to_create,
         batch_size=100_000
     )
 
-    if len(metrics_to_create) != models.MetricValue.objects.filter(metric_id=metric.id, time=time).count():
+    if len(metrics_to_create) != models.MetricValue.objects.filter(
+            metric_id=metric.id, time=time_dimension.time).count():
         print("Mismatch in created MetricValue objects.")
-        models.MetricValue.objects.filter(metric_id=metric.id, time=time).delete()
+        models.MetricValue.objects.filter(metric_id=metric.id, time=time_dimension.time).delete()
         time_dimension.total_cells = 0
         time_dimension.save()
-        clean_file(file_path)
         raise ValidationError("Error creating MetricValue objects.")
 
     time_dimension.total_cells = len(metrics_to_create)
@@ -153,8 +148,6 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     # --- Refresh predictions once all metrics are created ---
     for metric_value in metrics_to_create:
         metric_value.refresh_prediction()
-
-    clean_file(file_path)
 
     print(f"MetricValues created successfully for time {time}.")
 
@@ -170,10 +163,9 @@ def rasterize_cells_for_time_dimension(time_dimension_id: int):
     """
     time_dimension = models.MetricTimeDimension.objects.get(id=time_dimension_id)
 
-    metric = models.Metric.objects.get(id=time_dimension.metric_id)
-    metric_code = metric.code
+    metric = models.Metric.objects.select_related('group').get(id=time_dimension.metric_id)
 
-    print("Starting rasterization for time dimension: ", time_dimension.id, " for the metric: ", metric_code)
+    print("Starting rasterization for time dimension: ", time_dimension.id, " for the metric: ", metric.key)
 
     metrics = models.MetricValue.objects.filter(
         metric_id=time_dimension.metric_id,
@@ -257,7 +249,7 @@ def rasterize_cells_for_time_dimension(time_dimension_id: int):
     with rasterio.open(temp_tiff_path, "w", **cog_profile) as dst:
         dst.write(dst_array, 1)
 
-    key = f"{metric_code}/rasters/{time}.tiff"
+    key = f"{metric.storage_path}/rasters/{time}.tiff"
     s3_client.upload_file(temp_tiff_path, settings.S3_BUCKET_NAME, key)
     clean_file(temp_tiff_path)
 

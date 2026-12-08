@@ -5,6 +5,25 @@ import h3
 
 from src.utils.geo import geojson_to_h3_shape
 
+# Separator between the group code and the metric code in a metric key
+KEY_SEPARATOR = '.'
+
+
+class MetricQuerySet(QuerySet):
+
+    def filter_by_natural_key(self, group_code, code):
+        if group_code is None:
+            return self.filter(group__isnull=True, code=code)
+        return self.filter(group__code=group_code, code=code)
+
+    def filter_by_key(self, key: str):
+        """
+        Filters by a key such as "rm0.aedes_albopictus", or "bites" for a metric without group.
+        Codes are slugs, so they cannot contain the separator.
+        """
+        group_code, _, code = key.rpartition(KEY_SEPARATOR)
+        return self.filter_by_natural_key(group_code or None, code)
+
 
 class ProbabilityUnion(Aggregate):
     """

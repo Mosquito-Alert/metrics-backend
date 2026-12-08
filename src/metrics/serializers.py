@@ -19,9 +19,13 @@ class MetricListSerializer(ModelSerializer):
     """
     Serializer for listing the Metrics.
     """
+    key = serializers.CharField(
+        read_only=True,
+        help_text='Identifies the metric: "<group code>.<code>", or "<code>" if it has no group.')
+
     class Meta:
         model = models.Metric
-        fields = ['id', 'name', 'code', 'group']
+        fields = ['id', 'name', 'code', 'key', 'group']
         read_only_fields = ['created_at', 'updated_at']
 
 
@@ -40,6 +44,9 @@ class MetricSerializer(ModelSerializer):
     """
     Serializer for Metric.
     """
+    key = serializers.CharField(
+        read_only=True,
+        help_text='Identifies the metric: "<group code>.<code>", or "<code>" if it has no group.')
     time_dimension_step = serializers.ChoiceField(choices=[
         x.lower() for x in models.Metric.TimeDimensionStepType.names])
     spatial_coverage = serializers.ChoiceField(choices=[
@@ -59,7 +66,7 @@ class MetricSerializer(ModelSerializer):
 
     class Meta:
         model = models.Metric
-        fields = ['id', 'name', 'code', 'group', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
+        fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
                   'fill_value', 'spatial_aggregation', 'is_rasterized']
         read_only_fields = ['created_at', 'updated_at']
 

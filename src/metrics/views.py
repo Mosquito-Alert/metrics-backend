@@ -15,9 +15,19 @@ from rest_framework.viewsets import GenericViewSet
 from rest_framework_nested.viewsets import NestedViewSetMixin
 
 from src.metrics import filters, serializers
-from src.metrics.models import (Metric, MetricSpatialDimension,
+from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension,
                                 MetricTimeDimension, MetricValue)
 from src.utils.geo import geojson_to_h3_shape
+
+
+class MetricGroupViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
+    """
+    ViewSet for MetricGroup model.
+    """
+    queryset = MetricGroup.objects.prefetch_related('metrics')
+    serializer_class = serializers.MetricGroupSerializer
+    permission_classes = [AllowAny]
+    lookup_url_kwarg = "id"
 
 
 class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
@@ -27,7 +37,7 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
     queryset = Metric.objects.all()
     serializer_class = serializers.MetricSerializer
     permission_classes = [AllowAny]
-    filterset_class = None
+    filterset_class = filters.MetricFilter
     lookup_url_kwarg = "id"
 
     def get_serializer_class(self):
@@ -139,7 +149,7 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         def aggregate_by_geometry(self, request, *args, **kwargs):
             """
             Action that filters metric values by a given geometry (Polygon or MultiPolygon)
-            and aggregate its values by h3_index.
+            and aggregate its values by time, with the spatial aggregation of the metric (mean, sum, etc.).
             The geometry should be provided in the request body as GeoJSON format.
             """
             # TODO: Check permissions, maybe we don't want to allow any user to filter by geometry
@@ -173,7 +183,15 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
                 qs = filterset.qs
 
             # Aggregate by time
-            qs = qs.aggregate_mean_by_time()
+            times = None
+            if metric.fill_value is not None:
+                # Times without cells are failed or ongoing uploads: their values are unknown, so they aren't filled
+                times_qs = MetricTimeDimension.objects.filter(metric=metric, total_cells__gt=0)
+                times_filterset = filters.MetricValueFilterByPolygon(request.query_params, queryset=times_qs)
+                if times_filterset.is_valid():
+                    times_qs = times_filterset.qs
+                times = times_qs.values_list('time', flat=True)
+            qs = qs.aggregate_by_time(metric, n_cells=len(h3_indexes), times=times)
 
             # Wrap response
             response_data = {

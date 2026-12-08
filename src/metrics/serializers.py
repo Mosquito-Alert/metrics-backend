@@ -21,8 +21,19 @@ class MetricListSerializer(ModelSerializer):
     """
     class Meta:
         model = models.Metric
-        fields = ['id', 'name', 'code']
+        fields = ['id', 'name', 'code', 'group']
         read_only_fields = ['created_at', 'updated_at']
+
+
+class MetricGroupSerializer(ModelSerializer):
+    """
+    Serializer for MetricGroup, with its metrics.
+    """
+    metrics = MetricListSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = models.MetricGroup
+        fields = ['id', 'name', 'code', 'description', 'metrics']
 
 
 class MetricSerializer(ModelSerializer):
@@ -31,6 +42,10 @@ class MetricSerializer(ModelSerializer):
     """
     time_dimension_step = serializers.ChoiceField(choices=[
         x.lower() for x in models.Metric.TimeDimensionStepType.names])
+    spatial_coverage = serializers.ChoiceField(choices=[
+        x.lower() for x in models.Metric.SpatialCoverage.names])
+    spatial_aggregation = serializers.ChoiceField(choices=[
+        x.lower() for x in models.Metric.SpatialAggregation.names])
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
@@ -38,11 +53,14 @@ class MetricSerializer(ModelSerializer):
             x.name.lower()
             for x in models.Metric.TimeDimensionStepType if x.value == instance.time_dimension_step
         ][0]
+        ret['spatial_coverage'] = models.Metric.SpatialCoverage(instance.spatial_coverage).name.lower()
+        ret['spatial_aggregation'] = models.Metric.SpatialAggregation(instance.spatial_aggregation).name.lower()
         return ret
 
     class Meta:
         model = models.Metric
-        fields = ['id', 'name', 'code', 'time_dimension_step', 'is_predictable']
+        fields = ['id', 'name', 'code', 'group', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
+                  'fill_value', 'spatial_aggregation', 'is_rasterized']
         read_only_fields = ['created_at', 'updated_at']
 
 

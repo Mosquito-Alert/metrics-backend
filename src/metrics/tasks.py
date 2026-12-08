@@ -23,6 +23,24 @@ def clean_file(file_path: str):
         os.remove(file_path)
 
 
+def validate_sparse_cells(df: pd.DataFrame, metric: models.Metric):
+    """
+    Validates the cells of a sparse metric, which are not compared with the existing spatial dimensions.
+    """
+    invalid = [
+        str(h3_index) for h3_index in df["h3_index"].unique()
+        if not isinstance(h3_index, str)
+        or not h3.is_valid_cell(h3_index)
+        or h3.get_resolution(h3_index) != metric.h3_resolution
+    ]
+    if invalid:
+        raise ValidationError({"invalid_h3_index": invalid})
+
+    duplicated = df.loc[df["h3_index"].duplicated(), "h3_index"].unique()
+    if len(duplicated):
+        raise ValidationError({"duplicated_h3_index": list(duplicated)})
+
+
 @shared_task
 def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     """
@@ -47,19 +65,22 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
         time_dimension.total_cells = 0
         time_dimension.save()
 
-    # --- Retrieve DB spatial dimensions ---
-    spatial_dimensions = {
-        sd.h3_index: sd
-        for sd in models.MetricSpatialDimension.objects.filter(metric=metric).iterator(chunk_size=100000)
-    }
-    if not spatial_dimensions:
-        raise ValidationError("No spatial dimensions found in DB for this metric.")
+    is_sparse = metric.spatial_coverage == models.Metric.SpatialCoverage.SPARSE
 
-    db_h3 = set(spatial_dimensions.keys())
+    # --- Retrieve DB spatial dimensions ---
+    if not is_sparse:
+        db_h3 = set(
+            models.MetricSpatialDimension.objects
+            .filter(metric=metric)
+            .values_list('h3_index', flat=True)
+            .iterator(chunk_size=100000)
+        )
+        if not db_h3:
+            raise ValidationError("No spatial dimensions found in DB for this metric.")
 
     # --- Validate CSV content and collect h3_index ---
     try:
-        df = pd.read_csv(file_path, usecols=["h3_index", "value"])
+        df = pd.read_csv(file_path, usecols=["h3_index", "value"], dtype={"h3_index": str})
     except Exception as e:
         clean_file(file_path)
         raise ValidationError(f"Error reading CSV: {str(e)}")
@@ -78,7 +99,18 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
 
     # --- Validate h3_index consistency ---
     h3_set = set(df["h3_index"].unique())
-    if h3_set != db_h3:
+    if is_sparse:
+        try:
+            validate_sparse_cells(df, metric)
+        except ValidationError:
+            clean_file(file_path)
+            raise
+        models.MetricSpatialDimension.objects.bulk_create(
+            [models.MetricSpatialDimension(metric=metric, h3_index=h3_index) for h3_index in h3_set],
+            batch_size=2000,
+            ignore_conflicts=True
+        )
+    elif h3_set != db_h3:
         missing_in_db = h3_set - db_h3
         extra_in_db = db_h3 - h3_set
         clean_file(file_path)
@@ -89,15 +121,11 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
 
     # --- Build MetricValue objects ---
     metrics_to_create = []
-    for row in df.itertuples(index=False, name=None):
-        spatial_dimension = spatial_dimensions.get(row[0])
-        if not spatial_dimension:
-            # Should not happen, since we already validated h3_index
-            continue
+    for row in df[["h3_index", "value"]].itertuples(index=False, name=None):
         obj = models.MetricValue(
             metric_id=metric.id,
             time=time_dimension.time,
-            h3_index=spatial_dimension.h3_index,
+            h3_index=row[0],
             value=row[1] if pd.notna(row[1]) else None,
         )
         obj.clean(metric, bulk=True)
@@ -123,15 +151,16 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     time_dimension.save()
 
     # --- Refresh predictions once all metrics are created ---
-    for metric in metrics_to_create:
-        metric.refresh_prediction()
+    for metric_value in metrics_to_create:
+        metric_value.refresh_prediction()
 
     clean_file(file_path)
 
     print(f"MetricValues created successfully for time {time}.")
 
     # TODO: Better to chain them when calling the first task. For that, see how to retrieve the task IDs.
-    rasterize_cells_for_time_dimension.delay(time_dimension.id)
+    if metric.is_rasterized:
+        rasterize_cells_for_time_dimension.delay(time_dimension.id)
 
 
 @shared_task

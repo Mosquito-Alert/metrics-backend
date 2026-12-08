@@ -2,19 +2,38 @@
 from django.contrib import admin
 from django.utils.translation import gettext_lazy as _
 
-from src.metrics.models import Metric, MetricSpatialDimension, MetricTimeDimension,  PredictorConfig
+from src.metrics.models import Metric, MetricGroup, MetricSpatialDimension, MetricTimeDimension,  PredictorConfig
+
+
+@admin.register(MetricGroup)
+class MetricGroupAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'code')
+    search_fields = ('name', 'code')
+    ordering = ['name']
+    readonly_fields = ['created_at', 'updated_at']
+    fieldsets = (
+        (_('General'), {
+            'fields': ['name', 'code', 'description']
+        }),
+        (_('Dates'), {
+            'fields': ['created_at', 'updated_at']
+        }),
+    )
 
 
 @admin.register(Metric)
 class MetricAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name', 'code', 'is_predictable', 'h3_resolution', 'time_dimension_step')
+    list_display = ('id', 'name', 'code', 'group', 'is_predictable', 'h3_resolution', 'time_dimension_step')
     search_fields = ('name', 'code')
-    list_filter = ('is_predictable', 'h3_resolution')
+    list_filter = ('group', 'is_predictable', 'h3_resolution')
     ordering = ['-created_at']
     readonly_fields = ['created_at', 'updated_at']
     fieldsets = (
         (_('General'), {
-            'fields': ['name', 'code', 'time_dimension_step', 'is_predictable', 'h3_resolution']
+            'fields': ['name', 'code', 'group', 'time_dimension_step', 'is_predictable', 'h3_resolution']
+        }),
+        (_('Spatial behaviour'), {
+            'fields': ['spatial_coverage', 'fill_value', 'spatial_aggregation', 'is_rasterized']
         }),
         (_('Dates'), {
             'fields': ['created_at', 'updated_at']

@@ -6,6 +6,15 @@ from src.metrics import models
 import h3
 
 
+class MetricFilter(filters.FilterSet):
+    """
+    Filter for Metric model.
+    """
+    class Meta:
+        model = models.Metric
+        fields = ['group']
+
+
 class MetricValueFilter(filters.FilterSet):
     """
     Filter for MetricValue model.

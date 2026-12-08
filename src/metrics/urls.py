@@ -4,6 +4,7 @@ from src.metrics import routers, views
 
 
 router = routers.SimpleRouter()
+router.register('metric_groups', views.MetricGroupViewSet, basename='metric-groups')
 router.register('metrics', views.MetricViewSet, basename='metrics')
 
 metrics_router = routers.NestedSimpleRouter(router, r'metrics', lookup='')

@@ -24,6 +24,40 @@ class PredictionResult(TypedDict):
     yhat_lower: float
 
 
+class MetricGroup(models.Model):
+    """
+    Model to group related metrics under the same concept.
+    For example, the group "RM0" contains one metric per species (Aedes albopictus, Anopheles, etc.).
+    """
+    name = models.CharField(
+        max_length=255,
+        unique=True, null=False, blank=False,
+        verbose_name=_('Name'),
+        help_text=_('The name of the metric group.')
+    )
+    code = models.SlugField(
+        max_length=32,
+        unique=True, null=False, blank=False,
+        verbose_name=_('Code'),
+        help_text=_('The code of the metric group, used for identification purposes. Example: sampling_effort.'),
+    )
+    description = models.TextField(
+        null=False, blank=True, default='',
+        verbose_name=_('Description'),
+        help_text=_('The description of the metric group.')
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+        verbose_name = _('Metric Group')
+        verbose_name_plural = _('Metric Groups')
+
+    def __str__(self):
+        return self.name
+
+
 class Metric(models.Model):
     """
     Model to store the different metrics.
@@ -36,6 +70,29 @@ class Metric(models.Model):
         DAILY = 1, _('Daily')
         HOURLY = 2, _('Hourly')
 
+    class SpatialCoverage(models.IntegerChoices):
+        """
+        Which cells every upload has to contain.
+        """
+        FULL = 1, _('Full')
+        SPARSE = 2, _('Sparse')
+
+    class SpatialAggregation(models.IntegerChoices):
+        """
+        How the values of several cells are combined into one.
+        """
+        MEAN = 1, _('Mean')
+        SUM = 2, _('Sum')
+        PROBABILITY_UNION = 3, _('Probability union')
+
+    group = models.ForeignKey(
+        MetricGroup,
+        on_delete=models.SET_NULL,
+        related_name='metrics',
+        null=True, blank=True,
+        verbose_name=_('Group'),
+        help_text=_('The group the metric belongs to, if any.')
+    )
     name = models.CharField(
         max_length=255,
         unique=True, null=False, blank=False,
@@ -68,10 +125,56 @@ class Metric(models.Model):
         help_text=_('The H3 resolution of the metric. This is used to determine the H3 index of the metric.'),
         validators=[MinValueValidator(0), MaxValueValidator(15)]
     )
+    spatial_coverage = models.PositiveSmallIntegerField(
+        choices=SpatialCoverage.choices,
+        null=False, blank=False,
+        default=SpatialCoverage.FULL,
+        verbose_name=_('Spatial Coverage'),
+        help_text=_('Full: every upload must contain exactly the spatial dimensions of the metric. '
+                    'Sparse: an upload can contain any cell, and its spatial dimensions are created when missing.')
+    )
+    fill_value = models.FloatField(
+        null=True, blank=True,
+        verbose_name=_('Fill Value'),
+        help_text=_('Only for sparse metrics. The value of the cells that are absent from a time that has data. '
+                    'If null, absent cells are unknown.')
+    )
+    spatial_aggregation = models.PositiveSmallIntegerField(
+        choices=SpatialAggregation.choices,
+        null=False, blank=False,
+        default=SpatialAggregation.MEAN,
+        verbose_name=_('Spatial Aggregation'),
+        help_text=_('How the values of several cells are combined. Probability union is 1 - prod(1 - value), '
+                    'for values that are independent probabilities.')
+    )
+    is_rasterized = models.BooleanField(
+        null=False, blank=False,
+        default=True,
+        verbose_name=_('Is Rasterized'),
+        help_text=_('Whether a raster is generated for every uploaded time.')
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
+        constraints = [
+            models.CheckConstraint(
+                # 2 is SpatialCoverage.SPARSE (not reachable from here)
+                condition=models.Q(fill_value__isnull=True) | models.Q(spatial_coverage=2),
+                name='metric_fill_value_only_if_sparse',
+                violation_error_message=_('The fill value can only be set for sparse metrics.'),
+            ),
+            models.CheckConstraint(
+                # 3 is SpatialAggregation.PROBABILITY_UNION (not reachable from here)
+                condition=(
+                    models.Q(fill_value__isnull=True)
+                    | ~models.Q(spatial_aggregation=3)
+                    | models.Q(fill_value__gte=0, fill_value__lte=1)
+                ),
+                name='metric_fill_value_is_probability',
+                violation_error_message=_('The fill value must be between 0 and 1 for probability union metrics.'),
+            ),
+        ]
         ordering = ['-created_at']
         verbose_name = _('Metric')
         verbose_name_plural = _('Metrics')
@@ -270,6 +373,11 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
             raise ValidationError(
                 "Either 'value' or 'predicted_value' must be provided."
             )
+        if (
+            metric.spatial_aggregation == Metric.SpatialAggregation.PROBABILITY_UNION
+            and self.value is not None and not 0 <= self.value <= 1
+        ):
+            raise ValidationError("The value must be between 0 and 1 for probability union metrics.")
         if self._state.adding or self.has_changed(field_name='time'):
             self.time = clean_time_field(self.time, metric)
 

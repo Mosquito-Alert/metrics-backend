@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timezone
 
 import h3
 import numpy as np
@@ -6,13 +7,16 @@ import pandas as pd
 import pyarrow as pa
 import rasterio
 from celery import shared_task
+from dateutil import parser
 from django.conf import settings
+from django.db import transaction
 from h3ronpy.pandas.raster import rasterize_cells
 from rasterio.warp import Resampling, calculate_default_transform, reproject
 from rest_framework.exceptions import ValidationError
 
 from project.s3 import s3_client
 from src.metrics import models
+from src.utils.datetime import clean_time_field
 
 
 def clean_file(file_path: str):
@@ -23,18 +27,25 @@ def clean_file(file_path: str):
         os.remove(file_path)
 
 
-def validate_sparse_cells(df: pd.DataFrame, metric: models.Metric):
+def validate_cells(cells, metric: models.Metric):
     """
-    Validates the cells of a sparse metric, which are not compared with the existing spatial dimensions.
+    Validates that the cells are valid H3 cells with the resolution of the metric.
     """
     invalid = [
-        str(h3_index) for h3_index in df["h3_index"].unique()
+        str(h3_index) for h3_index in cells
         if not isinstance(h3_index, str)
         or not h3.is_valid_cell(h3_index)
         or h3.get_resolution(h3_index) != metric.h3_resolution
     ]
     if invalid:
         raise ValidationError({"invalid_h3_index": invalid})
+
+
+def validate_sparse_cells(df: pd.DataFrame, metric: models.Metric):
+    """
+    Validates the cells of a sparse metric, which are not compared with the existing spatial dimensions.
+    """
+    validate_cells(df["h3_index"].unique(), metric)
 
     duplicated = df.loc[df["h3_index"].duplicated(), "h3_index"].unique()
     if len(duplicated):
@@ -157,6 +168,211 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     # TODO: Better to chain them when calling the first task. For that, see how to retrieve the task IDs.
     if metric.is_rasterized:
         rasterize_cells_for_time_dimension.delay(time_dimension.id)
+
+
+SNAPSHOT_COLUMNS = ["time", "h3_index", "value"]
+
+
+def read_snapshot_file(file_path: str, metric: models.Metric) -> pd.DataFrame:
+    """
+    Reads and validates the file of a snapshot: a CSV (optionally gzipped) with the columns time, h3_index and value.
+    Times are converted to UTC and truncated to the time step of the metric.
+    """
+    try:
+        df = pd.read_csv(file_path, usecols=SNAPSHOT_COLUMNS, dtype={"time": str, "h3_index": str})
+    except Exception as e:
+        raise ValidationError(f"Error reading CSV: {str(e)}")
+    df = df[SNAPSHOT_COLUMNS]
+
+    if df.empty:
+        raise ValidationError("The uploaded CSV file is empty — no rows found.")
+    if df["time"].isna().any() or df["value"].isna().any():
+        raise ValidationError("The columns time and value cannot have empty values.")
+
+    now = datetime.now(timezone.utc)
+    cleaned_times, invalid, future = {}, [], []
+    for raw in df["time"].unique():
+        try:
+            parsed = parser.isoparse(raw)
+        except ValueError:
+            invalid.append(raw)
+            continue
+        parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+        if parsed > now:
+            future.append(raw)
+        cleaned_times[raw] = clean_time_field(parsed, metric)
+    if invalid:
+        raise ValidationError({"invalid_time": invalid})
+    if future:
+        raise ValidationError({"future_time": future})
+    df["time"] = pd.to_datetime(df["time"].map(cleaned_times), utc=True)
+
+    validate_cells(df["h3_index"].unique(), metric)
+
+    duplicated = df.duplicated(["time", "h3_index"])
+    if duplicated.any():
+        raise ValidationError({
+            "duplicated_time_h3_index": df.loc[duplicated, ["time", "h3_index"]].astype(str).head(100).values.tolist()
+        })
+
+    if metric.spatial_aggregation == models.Metric.SpatialAggregation.PROBABILITY_UNION:
+        if not df["value"].between(0, 1).all():
+            raise ValidationError("The values must be between 0 and 1 for probability union metrics.")
+
+    return df
+
+
+def validate_snapshot_full_cells(df: pd.DataFrame, metric: models.Metric):
+    """
+    Validates that every time of a full metric has exactly its spatial dimensions.
+    """
+    db_h3 = set(
+        models.MetricSpatialDimension.objects
+        .filter(metric=metric)
+        .values_list('h3_index', flat=True)
+        .iterator(chunk_size=100000)
+    )
+    if not db_h3:
+        raise ValidationError("No spatial dimensions found in DB for this metric.")
+    extra = set(df["h3_index"].unique()) - db_h3
+    if extra:
+        raise ValidationError({"missing_in_db": list(extra)})
+    # Without duplicates or extra cells, a time with as many cells as the metric has all of them
+    counts = df.groupby("time").size()
+    incomplete = counts[counts != len(db_h3)]
+    if len(incomplete):
+        raise ValidationError({"incomplete_time": [str(x) for x in incomplete.index[:100]]})
+
+
+def validate_snapshot_data_loss(df: pd.DataFrame, metric: models.Metric):
+    """
+    Rejects a snapshot that loses too many values or times compared with the served data, which usually means that
+    the file is truncated or incomplete.
+    """
+    served = dict(metric.time_dimensions.values_list('time', 'total_cells'))
+    if not served:
+        return
+    max_loss = settings.METRICS_SNAPSHOT_MAX_LOSS
+    lost_times = set(served) - {time.to_pydatetime() for time in df["time"].unique()}
+    served_values = sum(served.values())
+    if len(lost_times) > max_loss * len(served) or len(df) < (1 - max_loss) * served_values:
+        raise ValidationError({
+            "data_loss": (
+                f"The snapshot has {len(df)} values (served: {served_values}) and lacks {len(lost_times)} of the "
+                f"{len(served)} served times, more than the allowed {max_loss:.1%}. Upload it with allow_data_loss "
+                "if this is intended."
+            )
+        })
+
+
+def activate_metric_version(version: models.MetricVersion, df: pd.DataFrame) -> bool:
+    """
+    Makes the version the served one and replaces the time dimensions of the metric, in one transaction.
+    Returns False if a later version was activated meanwhile.
+    """
+    with transaction.atomic():
+        metric = models.Metric.objects.select_for_update().get(pk=version.metric_id)
+        if metric.active_version > version.number:
+            version.status = models.MetricVersion.Status.SUPERSEDED
+            version.save(update_fields=['status'])
+            return False
+
+        counts = {time.to_pydatetime(): int(n) for time, n in df.groupby("time").size().items()}
+        existing = {td.time: td for td in metric.time_dimensions.all()}
+        to_create, to_update = [], []
+        for time, n in counts.items():
+            time_dimension = existing.pop(time, None)
+            if time_dimension is None:
+                to_create.append(models.MetricTimeDimension(
+                    metric=metric, time=time, total_cells=n,
+                    type=models.MetricTimeDimension.MetricValueType.REANALYSIS))
+            else:
+                time_dimension.total_cells = n
+                time_dimension.type = models.MetricTimeDimension.MetricValueType.REANALYSIS
+                to_update.append(time_dimension)
+        # bulk_create and bulk_update skip save(), which would count the values of the still active version
+        models.MetricTimeDimension.objects.bulk_create(to_create, batch_size=5000)
+        models.MetricTimeDimension.objects.bulk_update(to_update, ['total_cells', 'type'], batch_size=5000)
+        models.MetricTimeDimension.objects.filter(pk__in=[td.pk for td in existing.values()]).delete()
+
+        metric.versions.filter(status=models.MetricVersion.Status.ACTIVE).update(
+            status=models.MetricVersion.Status.SUPERSEDED)
+        version.status = models.MetricVersion.Status.ACTIVE
+        version.activated_at = datetime.now(timezone.utc)
+        version.save(update_fields=['status', 'activated_at'])
+        models.Metric.objects.filter(pk=metric.pk).update(active_version=version.number)
+    return True
+
+
+@shared_task
+def create_metric_snapshot(file_path: str, version_id: int):
+    """
+    Loads a snapshot: a file with all the values of a metric (time, h3_index, value), which replaces all the served
+    values at once. The values are inserted as a new version, which is only served once it is complete. Then the
+    older versions are deleted.
+    """
+    version = models.MetricVersion.objects.select_related('metric__group').get(id=version_id)
+    metric = version.metric
+    inserted = False
+    try:
+        try:
+            df = read_snapshot_file(file_path, metric)
+        finally:
+            clean_file(file_path)
+
+        if metric.spatial_coverage == models.Metric.SpatialCoverage.SPARSE:
+            models.MetricSpatialDimension.objects.bulk_create(
+                [models.MetricSpatialDimension(metric=metric, h3_index=h) for h in df["h3_index"].unique()],
+                batch_size=2000,
+                ignore_conflicts=True
+            )
+        else:
+            validate_snapshot_full_cells(df, metric)
+        if not version.allow_data_loss:
+            validate_snapshot_data_loss(df, metric)
+
+        version.total_values, version.total_times = len(df), df["time"].nunique()
+        version.save(update_fields=['total_values', 'total_times'])
+
+        # One insert per year, so every insert writes to a single partition (the table is partitioned by metric and
+        # year) and creates one data part
+        inserted = True
+        df = df.sort_values(["time", "h3_index"])
+        for _, year in df.groupby(df["time"].dt.year):
+            # QuerySet.bulk_create: the manager one groups the inserts by time
+            models.MetricValue.objects.get_queryset().bulk_create([
+                models.MetricValue(
+                    metric_id=metric.id, h3_index=h3_index, time=time.to_pydatetime(), value=float(value),
+                    version=version.number)
+                for time, h3_index, value in year.itertuples(index=False, name=None)
+            ], batch_size=1_000_000)
+
+        stored = models.MetricValue.objects.filter(metric_id=metric.id, version=version.number).count()
+        if stored != len(df):
+            raise ValidationError(f"Error creating MetricValue objects: {stored} stored of {len(df)}.")
+
+        if not activate_metric_version(version, df):
+            models.MetricValue.objects.lightweight_delete(metric.id, version=version.number)
+            print(f"Version {version.number} of the metric {metric.key} was superseded before being activated.")
+            return {"version": version.number, "status": "superseded"}
+    except Exception as e:
+        version.status = models.MetricVersion.Status.FAILED
+        version.error = str(getattr(e, 'detail', e))[:10000]
+        version.save(update_fields=['status', 'error'])
+        if inserted:
+            models.MetricValue.objects.lightweight_delete(metric.id, version=version.number)
+        raise
+
+    # The older versions are no longer served. This hides their rows at once; ClickHouse frees their disk space
+    # later, when it merges the data parts (see MetricValueManager.lightweight_delete).
+    models.MetricValue.objects.lightweight_delete(metric.id, version_lt=version.number)
+    print(f"Version {version.number} of the metric {metric.key} activated: {len(df)} values.")
+
+    if metric.is_rasterized:
+        for time_dimension_id in metric.time_dimensions.values_list('id', flat=True):
+            rasterize_cells_for_time_dimension.delay(time_dimension_id)
+
+    return {"version": version.number, "status": "active", "values": len(df), "times": version.total_times}
 
 
 @shared_task

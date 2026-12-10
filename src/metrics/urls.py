@@ -14,6 +14,9 @@ metrics_router.register(
     'spatial_dimensions', views.MetricViewSet.MetricSpatialDimensionViewSet, basename='metric-spatial-dimensions')
 
 metrics_router.register(
+    'versions', views.MetricViewSet.MetricVersionViewSet, basename='metric-versions')
+
+metrics_router.register(
     'time_dimensions', views.MetricViewSet.MetricTimeDimensionViewSet, basename='metric-time-dimensions')
 
 app_name = 'metrics'

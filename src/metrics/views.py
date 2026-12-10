@@ -15,7 +15,7 @@ from rest_framework.viewsets import GenericViewSet
 from rest_framework_nested.viewsets import NestedViewSetMixin
 
 from src.metrics import filters, serializers
-from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension,
+from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension, MetricVersion,
                                 MetricTimeDimension, MetricValue)
 from src.utils.geo import geojson_to_h3_shape
 
@@ -81,6 +81,51 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
                 return queryset
             # Only the active version of the metric is served
             return queryset.filter(version=self.get_metric().active_version)
+
+        @extend_schema(
+            responses={
+                202: OpenApiResponse(
+                    description='File accepted for processing',
+                    response=inline_serializer(
+                        name='MetricSnapshotResponse',
+                        fields={
+                            'status': drf_serializers.CharField(),
+                            'task_id': drf_serializers.CharField(),
+                            'version': drf_serializers.IntegerField(),
+                        }
+                    ),
+                )
+            }
+        )
+        @action(
+            methods=['POST'],
+            detail=False,
+            url_path='snapshot',
+            url_name='snapshot',
+            serializer_class=serializers.MetricSnapshotSerializer,
+            authentication_classes=[TokenAuthentication],
+            permission_classes=[IsAuthenticated]
+        )
+        def post_snapshot(self, request, *args, **kwargs):
+            """
+            Action that replaces all the values of a metric with the ones of a file (a snapshot).\n
+
+            The endpoint accepts a **CSV file**, optionally gzipped (".csv.gz"), with the columns **time, h3_index,
+            value**: "time" is an ISO 8601 date or datetime (UTC if it has no timezone), "h3_index" (hexadecimal
+            string) is the H3 index of the cell and "value" (float) is the value for that cell and time.
+            Times cannot be in the future, and they are stored as reanalysis.\n
+
+            The values are loaded as a new version of the metric, which is only served once it is complete and valid,
+            together with its time dimensions. Until then, the previous version is served. Times that are not in the
+            file stop being served. A snapshot that lacks more than a small share of the served values or times is
+            rejected, unless "allow_data_loss" is true.\n
+
+            The response contains the number of the new version, whose status is listed in the versions of the
+            metric.\n
+            """
+            serializer = self.get_serializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            return Response(serializer.save(), status=status.HTTP_202_ACCEPTED)
 
         @extend_schema(
             responses={
@@ -228,6 +273,14 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         permission_classes = [AllowAny]
         lookup_field = 'h3_index'  # the actual model field
         # lookup_url_kwarg = 'h3_index'  # matches the router kwarg name
+
+    class MetricVersionViewSet(NestedMetricAttributeMixin, ListModelMixin, GenericViewSet):
+        """
+        ViewSet for MetricVersion model: the snapshot uploads of a metric.
+        """
+        queryset = MetricVersion.objects.all()
+        serializer_class = serializers.MetricVersionSerializer
+        permission_classes = [AllowAny]
 
     class MetricTimeDimensionViewSet(NestedMetricAttributeMixin, ListModelMixin, GenericViewSet):
         """

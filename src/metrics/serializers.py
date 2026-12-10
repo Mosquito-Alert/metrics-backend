@@ -4,12 +4,14 @@ import uuid
 from datetime import datetime, timezone
 
 from dateutil import parser
+from django.db import transaction
+from django.db.models import Max
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 from rest_framework.serializers import ModelSerializer, Serializer
 from rest_framework_gis.fields import GeometryField
 
-from src.metrics.tasks import create_metric_values
+from src.metrics.tasks import create_metric_snapshot, create_metric_values
 from src.utils.datetime import clean_time_field
 
 from . import models
@@ -66,7 +68,7 @@ class MetricSerializer(ModelSerializer):
 
     class Meta:
         model = models.Metric
-        fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
+        fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'active_version', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
                   'fill_value', 'spatial_aggregation', 'is_rasterized']
         read_only_fields = ['created_at', 'updated_at']
 
@@ -272,4 +274,73 @@ class MetricFileSerializer(Serializer):
         return {
             "status": "Processing started in background.",
             "task_id": task_res.id
+        }
+
+
+class MetricVersionSerializer(ModelSerializer):
+    """
+    Serializer for the MetricVersion model.
+    """
+    status = serializers.ChoiceField(choices=[x.lower() for x in models.MetricVersion.Status.names])
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        ret['status'] = models.MetricVersion.Status(instance.status).name.lower()
+        return ret
+
+    class Meta:
+        model = models.MetricVersion
+        fields = ['number', 'label', 'status', 'total_values', 'total_times', 'created_at', 'activated_at']
+        read_only_fields = fields
+
+
+class MetricSnapshotSerializer(Serializer):
+    """
+    Serializer for uploading a snapshot: a file with all the values of a metric, which replaces the served ones.
+    """
+    SUFFIXES = ('.csv.gz', '.csv')
+
+    file = serializers.FileField(
+        help_text='CSV file (optionally gzipped, ".csv.gz") with the columns time, h3_index and value.')
+    label = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, default='',
+        help_text='Identifies the source of the data. Example: the release of the dataset (v2026-12-03).')
+    allow_data_loss = serializers.BooleanField(
+        required=False, default=False,
+        help_text='Accept a snapshot with much fewer values or times than the served one.')
+
+    def validate_file(self, file):
+        if not file.name.lower().endswith(self.SUFFIXES):
+            raise ValidationError('The file must be a CSV (.csv) or a gzipped CSV (.csv.gz).')
+        return file
+
+    def create(self, validated_data):
+        """
+        (Async) Creates a new version of the metric with the values of the file.
+        """
+        file = validated_data['file']
+        suffix = next(x for x in self.SUFFIXES if file.name.lower().endswith(x))
+
+        temp_dir = os.environ.get('SHARED_TEMP_DIR', "/tmp")
+        file_path = os.path.join(temp_dir, f"{uuid.uuid4()}{suffix}")
+        with open(file_path, 'wb+') as destination:
+            for chunk in file.chunks():
+                destination.write(chunk)
+
+        with transaction.atomic():
+            # Lock the metric so that concurrent uploads get different version numbers
+            metric = models.Metric.objects.select_for_update().get(pk=self.context['metric'].pk)
+            last_number = metric.versions.aggregate(number=Max('number'))['number'] or 0
+            version = models.MetricVersion.objects.create(
+                metric=metric,
+                number=max(last_number, metric.active_version) + 1,
+                label=validated_data['label'],
+                allow_data_loss=validated_data['allow_data_loss'],
+            )
+
+        task_res = create_metric_snapshot.delay(file_path=file_path, version_id=version.id)
+        return {
+            "status": "Processing started in background.",
+            "task_id": task_res.id,
+            "version": version.number,
         }

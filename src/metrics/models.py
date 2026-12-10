@@ -26,6 +26,14 @@ class PredictionResult(TypedDict):
     yhat_lower: float
 
 
+class toYear(clickhouse_models.toYYYYMM):
+    """
+    ClickHouse toYear(time, timezone), used in the partition key of MetricValue (django-clickhouse-backend only
+    provides toYYYYMM and similar). The SQL function name is the class name.
+    """
+    output_field = clickhouse_models.UInt16Field()
+
+
 class MetricGroup(models.Model):
     """
     Model to group related metrics under the same concept.
@@ -172,6 +180,13 @@ class Metric(models.Model):
         verbose_name=_('Is Rasterized'),
         help_text=_('Whether a raster is generated for every uploaded time.')
     )
+    active_version = models.PositiveIntegerField(
+        null=False, blank=False,
+        default=0,
+        editable=False,
+        verbose_name=_('Active Version'),
+        help_text=_('The version of the values that is served. 0 for metrics that were never uploaded as a snapshot.')
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -271,6 +286,81 @@ class Metric(models.Model):
         super().save(*args, **kwargs)
 
 
+class MetricVersion(models.Model):
+    """
+    Model to store each snapshot upload of a metric: a complete set of values that replaces the previous one.
+    """
+    class Status(models.IntegerChoices):
+        LOADING = 1, _('Loading')
+        ACTIVE = 2, _('Active')
+        SUPERSEDED = 3, _('Superseded')
+        FAILED = 4, _('Failed')
+
+    metric = models.ForeignKey(
+        Metric,
+        on_delete=models.CASCADE,
+        related_name='versions',
+        verbose_name=_('Metric'),
+        help_text=_('The metric of the version.')
+    )
+    number = models.PositiveIntegerField(
+        null=False, blank=False,
+        verbose_name=_('Number'),
+        help_text=_('The number of the version, stored with every value of the metric. It starts at 1.')
+    )
+    label = models.CharField(
+        max_length=255,
+        null=False, blank=True, default='',
+        verbose_name=_('Label'),
+        help_text=_('Identifies the source of the data. Example: the release of the dataset (v2026-12-03).')
+    )
+    status = models.PositiveSmallIntegerField(
+        choices=Status.choices,
+        null=False, blank=False,
+        default=Status.LOADING,
+        verbose_name=_('Status'),
+        help_text=_('Loading, active (the one served), superseded (by a later version) or failed.')
+    )
+    allow_data_loss = models.BooleanField(
+        null=False, blank=False,
+        default=False,
+        verbose_name=_('Allow Data Loss'),
+        help_text=_('Whether the version can have much fewer values or times than the active one.')
+    )
+    total_values = models.PositiveIntegerField(
+        null=True, blank=True,
+        verbose_name=_('Total Values'),
+        help_text=_('The number of values of the version.')
+    )
+    total_times = models.PositiveIntegerField(
+        null=True, blank=True,
+        verbose_name=_('Total Times'),
+        help_text=_('The number of times of the version.')
+    )
+    error = models.TextField(
+        null=False, blank=True, default='',
+        verbose_name=_('Error'),
+        help_text=_('Why the version failed.')
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    activated_at = models.DateTimeField(
+        null=True, blank=True,
+        verbose_name=_('Activated At'),
+        help_text=_('When the version started being served.')
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['metric', 'number'], name='metric_version_unique_number'),
+        ]
+        ordering = ['metric', '-number']
+        verbose_name = _('Metric Version')
+        verbose_name_plural = _('Metric Versions')
+
+    def __str__(self):
+        return f"Version {self.number} of the metric {self.metric_id}"
+
+
 class PredictorConfig(models.Model):
     """
     Model to store the configuration of the predictor.
@@ -344,6 +434,12 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
         null=False, blank=True,
         verbose_name=_('Time'),
         help_text=_('The time in which the raw value was recorded. Maximum precision is one minute.'),
+    )
+    version = clickhouse_models.UInt32Field(
+        null=False, blank=True,
+        default=0,
+        verbose_name=_('Version'),
+        help_text=_('The version of the metric the value belongs to. Only the active version of the metric is served.'),
     )
     value = clickhouse_models.Float32Field(
         null=True, blank=True,
@@ -488,15 +584,18 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
             if "update_fields" not in kwargs:
                 kwargs["update_fields"] = [
                     f.name for f in self._meta.fields
-                    if f.name not in ("time", "metric_id", "h3_index", "id")
+                    if f.name not in ("time", "metric_id", "h3_index", "version", "id")
                 ]
 
         # Check if the metric value already exists
         if is_adding:
+            # Single values are always written to the active version (snapshots are bulk inserted)
+            self.version = self.metric.active_version
             existing = MetricValue.objects.filter(
                 metric_id=self.metric_id,
                 h3_index=self.h3_index,
-                time=self.time
+                time=self.time,
+                version=self.version,
             ).exists()
             if existing:
                 raise IntegrityError(
@@ -512,10 +611,34 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
                 self.refresh_prediction()
 
     class Meta:
+        # How the table is laid out on disk. ClickHouse stores it as immutable data parts, sorted by the sorting key
+        # (order_by) and grouped by the partition key (partition_by). It never merges parts of different partitions.
+        #
+        # - Primary key (metric_id, h3_index, time): the sparse index used to skip data in queries. Every query filters
+        #   by metric_id first, then by cell and/or time. It must be a prefix of the sorting key.
+        # - Sorting key (+ version): a ReplacingMergeTree collapses rows with the same sorting key on merge. With the
+        #   version in it, the rows of a snapshot being loaded never replace the rows of the active version of the
+        #   same cell and time; the old version is removed afterwards with a lightweight delete
+        #   (MetricValueManager.lightweight_delete).
+        # - Partition key (metric_id, year): values are always written, replaced and deleted one metric at a time.
+        #   With metric_id in the partition key, a data part never holds rows of two metrics, so deleting or replacing
+        #   the values of a metric (and the merges that later free the deleted rows) never rewrites the parts of
+        #   another metric. Partitions could also be dropped per metric in the future (e.g. when a metric is deleted).
+        #   The time part is a year because the number of partitions is the number of metrics times the number of
+        #   periods, and ClickHouse recommends coarse partitions: with thousands of them, inserts, merges and server
+        #   startup slow down. A year adds a single partition per metric and year. A finer period (e.g. a month)
+        #   would multiply the partitions (12 per metric and year), and split small metrics (a few thousand values
+        #   per period) into many tiny parts that never merge together, as merges never cross partitions: worse
+        #   compression and more files per query. Its only gain is that queries over a short time range could skip
+        #   more data by partition, which does not make up for those costs. A year of the largest metric (RM0, ~1B
+        #   rows) is still a reasonable partition size.
+        #   Changing the partition key requires rebuilding the table (see migration 0003_metric_versions).
+        # - h3_index bloom filter (indexes): a skip index. It lets the queries that filter by a set of cells skip the
+        #   granules (blocks of index_granularity rows) holding none of them, where the primary key alone cannot.
         engine = clickhouse_models.ReplacingMergeTree(
             primary_key=['metric_id', 'h3_index', 'time'],
-            order_by=['metric_id', 'h3_index', 'time'],
-            partition_by=[clickhouse_models.toYYYYMM('time')],
+            order_by=['metric_id', 'h3_index', 'time', 'version'],
+            partition_by=['metric_id', toYear('time')],
             index_granularity=4096,
             # TODO: Think about add TTL in the future. Either remove data or move it to a different table.
             # Note: For that, use a custom migration since it is not supported by django-clickhouse-backend for now:
@@ -635,7 +758,7 @@ class MetricTimeDimension(LifecycleModelMixin, models.Model):
     def save(self, *args, **kwargs):
         if self._state.adding or self.has_changed(field_name='time'):
             self.time = clean_time_field(self.time, self.metric)
-            self.total_cells = MetricValue.objects.filter(time=self.time, metric_id=self.metric_id).count()
+            self.total_cells = MetricValue.objects.for_metric(self.metric).filter(time=self.time).count()
         super().save(*args, **kwargs)
 
     def __str__(self):

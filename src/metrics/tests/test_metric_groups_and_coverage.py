@@ -362,8 +362,9 @@ def test_raster_storage_path(tmp_path, settings):
     metric = create_metric(group=group, code='albopictus')
     time_dimension = models.MetricTimeDimension.objects.create(
         metric=metric, time=utils.time1, type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
-    with patch.object(tasks.models.MetricValue.objects, 'filter') as values, \
+    with patch.object(tasks.models.MetricValue.objects, 'for_metric') as values, \
             patch.object(tasks, 's3_client') as s3, patch.dict('os.environ', {'SHARED_TEMP_DIR': str(tmp_path)}):
-        values.return_value.values.return_value.iterator.return_value = [{'h3_index': CENTER, 'value': 1.0}]
+        values.return_value.filter.return_value.values.return_value.iterator.return_value = [
+            {'h3_index': CENTER, 'value': 1.0}]
         tasks.rasterize_cells_for_time_dimension(time_dimension.id)
     assert s3.upload_file.call_args.args[2] == 'rm0/albopictus/rasters/2025-01-01T00:00.tiff'

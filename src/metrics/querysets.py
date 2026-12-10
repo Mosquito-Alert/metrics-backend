@@ -36,6 +36,12 @@ class ProbabilityUnion(Aggregate):
 
 class MetricValueQuerySet(QuerySet):
 
+    def for_metric(self, metric):
+        """
+        The values of a metric that are served: those of its active version.
+        """
+        return self.filter(metric_id=metric.id, version=metric.active_version)
+
     def filter_by_polygon(self, geometry: dict, resolution: int):
         h3_shape = geojson_to_h3_shape(geometry)
 

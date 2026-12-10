@@ -53,9 +53,17 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             'id': 'metric_id'
         }
 
+        def get_metric(self) -> Metric:
+            """
+            The metric of the URL (cached), or a 404 error.
+            """
+            if not hasattr(self, '_metric'):
+                self._metric = get_object_or_404(Metric.objects.select_related('group'), pk=self.kwargs.get('id'))
+            return self._metric
+
         def get_serializer_context(self):
             context = super().get_serializer_context()
-            context['metric'] = get_object_or_404(Metric.objects.all(), pk=self.request.data.get('metric_id'))
+            context['metric'] = self.get_metric()
             return context
 
     class MetricValueViewSet(NestedMetricAttributeMixin, ListModelMixin, GenericViewSet):
@@ -66,6 +74,13 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         serializer_class = serializers.MetricValueSerializer
         permission_classes = [AllowAny]
         filterset_class = filters.MetricValueFilter
+
+        def get_queryset(self):
+            queryset = super().get_queryset()
+            if getattr(self, 'swagger_fake_view', False):
+                return queryset
+            # Only the active version of the metric is served
+            return queryset.filter(version=self.get_metric().active_version)
 
         @extend_schema(
             responses={
@@ -154,7 +169,7 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             """
             # TODO: Check permissions, maybe we don't want to allow any user to filter by geometry
             # Validate that metric exists
-            metric = get_object_or_404(Metric.objects.all(), pk=kwargs.get('id'))
+            metric = self.get_metric()
 
             # Validate geometry
             req_serializer = serializers.GeoJSONModelSerializer(data=request.data)

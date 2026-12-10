@@ -99,6 +99,7 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
                 time=time,
                 h3_index=h3_index,
                 value=value if pd.notna(value) else None,
+                version=metric.active_version,
             )
             obj.clean(metric, bulk=True)
             metrics_to_create.append(obj)
@@ -124,7 +125,8 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
 
     if previous_time_dimension:
         print("Time dimension already has cells, deleting existing MetricValues for this time.")
-        models.MetricValue.objects.filter(metric_id=metric.id, time=time_dimension.time).delete()
+        models.MetricValue.objects.lightweight_delete(
+            metric.id, version=metric.active_version, time=time_dimension.time)
         time_dimension.total_cells = 0
         time_dimension.save()
 
@@ -134,10 +136,11 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
         batch_size=100_000
     )
 
-    if len(metrics_to_create) != models.MetricValue.objects.filter(
-            metric_id=metric.id, time=time_dimension.time).count():
+    if len(metrics_to_create) != models.MetricValue.objects.for_metric(metric).filter(
+            time=time_dimension.time).count():
         print("Mismatch in created MetricValue objects.")
-        models.MetricValue.objects.filter(metric_id=metric.id, time=time_dimension.time).delete()
+        models.MetricValue.objects.lightweight_delete(
+            metric.id, version=metric.active_version, time=time_dimension.time)
         time_dimension.total_cells = 0
         time_dimension.save()
         raise ValidationError("Error creating MetricValue objects.")
@@ -167,8 +170,7 @@ def rasterize_cells_for_time_dimension(time_dimension_id: int):
 
     print("Starting rasterization for time dimension: ", time_dimension.id, " for the metric: ", metric.key)
 
-    metrics = models.MetricValue.objects.filter(
-        metric_id=time_dimension.metric_id,
+    metrics = models.MetricValue.objects.for_metric(metric).filter(
         time=time_dimension.time
     ).values("h3_index", "value").iterator(10000)
 

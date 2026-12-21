@@ -46,7 +46,7 @@ A new *full* metric needs its spatial dimensions loaded before any upload is acc
 
 `python manage.py fail_stale_metric_versions [--metric ID] [--hours N] [--dry-run]` marks snapshot versions stuck in *loading* as failed and deletes their values.
 
-Pushing a `v*` tag builds and publishes the production image to ghcr.io. That workflow does not run tests.
+CI (`.github/workflows/`): `tests.yml` runs the test suite (with the `docker-compose.local.yml` services) and `makemigrations --check` on every push to `main`. Pushing a `v*` tag runs `publish-api-image.yml`, which calls `tests.yml` first and only builds and publishes the production image to ghcr.io if the tests pass.
 
 ## Architecture
 

@@ -1,0 +1,73 @@
+name: Tests
+
+# Runs the test suite with the same Docker Compose services used locally (PostgreSQL and ClickHouse), on:
+# - every push to main (merged pull requests),
+# - every published image: publish-api-image.yml calls this workflow before building it (tags "v*"),
+# - on demand, from the Actions tab.
+on:
+  push:
+    branches:
+      - main
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run the tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE: docker compose -f docker-compose.local.yml
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # The image of the "api" service of docker-compose.local.yml (same name and build arguments), cached between
+      # runs. Compose uses it instead of building it again.
+      - name: Build the API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: mosquito-alert/metrics-api
+          build-args: |
+            DEV=true
+            BUILD_ENVIRONMENT=local
+          cache-from: type=gha,scope=tests
+          cache-to: type=gha,scope=tests,mode=max
+
+      - name: Start PostgreSQL and ClickHouse
+        run: |
+          $COMPOSE up -d db olap redis
+          # ClickHouse answers "Ok." on /ping once it accepts queries
+          for _ in $(seq 1 60); do
+            curl -sf http://localhost:8123/ping && break
+            sleep 2
+          done
+          curl -sf http://localhost:8123/ping
+
+      # The -e overrides are needed because the container environment takes precedence over pytest.ini
+      # (see AGENTS.md). --create-db: the test databases are always created from the migrations.
+      - name: Run the tests
+        run: |
+          $COMPOSE run --rm -T -e DEBUG=False -e DJANGO_SETTINGS_MODULE=project.settings.test api \
+            sh -c 'python manage.py wait_for_db && pytest --create-db -p no:cacheprovider'
+
+      - name: Check that the migrations are up to date
+        run: |
+          $COMPOSE run --rm -T -e DEBUG=False -e DJANGO_SETTINGS_MODULE=project.settings.test api \
+            python manage.py makemigrations --check --dry-run
+
+      - name: Show the service logs
+        if: failure()
+        run: $COMPOSE logs --no-color db olap
+
+      - name: Stop the services
+        if: always()
+        run: $COMPOSE down --volumes

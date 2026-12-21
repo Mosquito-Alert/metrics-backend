@@ -1,12 +1,46 @@
-from django.db.models import Avg
+from django.db.models import Aggregate, Avg, Count, FloatField, Sum
 from rest_framework.generics import QuerySet
 import h3
 
 
 from src.utils.geo import geojson_to_h3_shape
 
+# Separator between the group code and the metric code in a metric key
+KEY_SEPARATOR = '.'
+
+
+class MetricQuerySet(QuerySet):
+
+    def filter_by_natural_key(self, group_code, code):
+        if group_code is None:
+            return self.filter(group__isnull=True, code=code)
+        return self.filter(group__code=group_code, code=code)
+
+    def filter_by_key(self, key: str):
+        """
+        Filters by a key such as "rm0.aedes_albopictus", or "bites" for a metric without group.
+        Codes are slugs, so they cannot contain the separator.
+        """
+        group_code, _, code = key.rpartition(KEY_SEPARATOR)
+        return self.filter_by_natural_key(group_code or None, code)
+
+
+class ProbabilityUnion(Aggregate):
+    """
+    Probability of at least one of several independent events: 1 - prod(1 - p).
+    """
+    function = 'ProbabilityUnion'
+    template = '(1 - exp(sum(log1p(-%(expressions)s))))'
+    output_field = FloatField()
+
 
 class MetricValueQuerySet(QuerySet):
+
+    def for_metric(self, metric):
+        """
+        The values of a metric that are served: those of its active version.
+        """
+        return self.filter(metric_id=metric.id, version=metric.active_version)
 
     def filter_by_polygon(self, geometry: dict, resolution: int):
         h3_shape = geojson_to_h3_shape(geometry)
@@ -14,6 +48,57 @@ class MetricValueQuerySet(QuerySet):
         h3_indexes = h3.polygon_to_cells(h3shape=h3_shape, res=resolution)
 
         return self.filter(h3_index__in=h3_indexes)
+
+    def aggregate_by_time(self, metric, n_cells: int, times=None):
+        """
+        Combines the cells of each time, with the spatial aggregation of the metric.
+
+        If the metric has a fill value, the cells without a value (out of n_cells) take it, and `times` (the times
+        with data of the metric) that have no rows here are included. Predictions are only aggregated for means
+        without fill value, since confidence bands cannot be combined otherwise.
+        """
+        aggregation = metric.spatial_aggregation
+        is_mean = aggregation == metric.SpatialAggregation.MEAN
+
+        if metric.fill_value is None and is_mean:
+            return self.aggregate_mean_by_time()
+
+        function = {
+            metric.SpatialAggregation.MEAN: Sum,
+            metric.SpatialAggregation.SUM: Sum,
+            metric.SpatialAggregation.PROBABILITY_UNION: ProbabilityUnion,
+        }[aggregation]
+        rows = {
+            row['time']: row
+            for row in self.values('time').annotate(total=function('value'), n=Count('value')).order_by('time')
+        }
+
+        fill_times = []
+        if metric.fill_value is not None and n_cells > 0:
+            fill_times = [time for time in (times or []) if time not in rows]
+
+        results = []
+        for time in sorted([*rows, *fill_times]):
+            row = rows.get(time, {'total': 0.0, 'n': 0})
+            value, n = row['total'], row['n']
+            if metric.fill_value is not None:
+                n_missing = max(n_cells - n, 0)
+                if aggregation == metric.SpatialAggregation.PROBABILITY_UNION:
+                    value = 1 - (1 - value) * (1 - metric.fill_value) ** n_missing
+                else:
+                    value += metric.fill_value * n_missing
+                    n += n_missing
+            if is_mean:
+                value /= n
+            results.append({
+                'time': time,
+                'value': value,
+                'predicted_value': None,
+                'lower_confidence_band': None,
+                'upper_confidence_band': None,
+                'anomaly_degree': None,
+            })
+        return results
 
     def aggregate_mean_by_time(self):
         return (

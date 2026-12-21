@@ -2,19 +2,39 @@
 from django.contrib import admin
 from django.utils.translation import gettext_lazy as _
 
-from src.metrics.models import Metric, MetricSpatialDimension, MetricTimeDimension,  PredictorConfig
+from src.metrics.models import Metric, MetricGroup, MetricSpatialDimension, MetricVersion, MetricTimeDimension,  PredictorConfig
+
+
+@admin.register(MetricGroup)
+class MetricGroupAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'code')
+    search_fields = ('name', 'code')
+    ordering = ['name']
+    readonly_fields = ['created_at', 'updated_at']
+    fieldsets = (
+        (_('General'), {
+            'fields': ['name', 'code', 'description']
+        }),
+        (_('Dates'), {
+            'fields': ['created_at', 'updated_at']
+        }),
+    )
 
 
 @admin.register(Metric)
 class MetricAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name', 'code', 'is_predictable', 'h3_resolution', 'time_dimension_step')
-    search_fields = ('name', 'code')
-    list_filter = ('is_predictable', 'h3_resolution')
+    list_display = ('id', 'name', 'key', 'group', 'is_predictable', 'h3_resolution', 'time_dimension_step')
+    search_fields = ('name', 'code', 'group__code')
+    list_select_related = ('group',)
+    list_filter = ('group', 'is_predictable', 'h3_resolution')
     ordering = ['-created_at']
-    readonly_fields = ['created_at', 'updated_at']
+    readonly_fields = ['created_at', 'updated_at', 'active_version']
     fieldsets = (
         (_('General'), {
-            'fields': ['name', 'code', 'time_dimension_step', 'is_predictable', 'h3_resolution']
+            'fields': ['group', 'name', 'code', 'description', 'unit', 'time_dimension_step', 'is_predictable', 'h3_resolution']
+        }),
+        (_('Spatial behaviour'), {
+            'fields': ['spatial_coverage', 'fill_value', 'spatial_aggregation', 'is_rasterized', 'active_version']
         }),
         (_('Dates'), {
             'fields': ['created_at', 'updated_at']
@@ -40,6 +60,22 @@ class MetricAdmin(admin.ModelAdmin):
 
 #     )
 #     readonly_fields = ['anomaly_degree']
+
+
+@admin.register(MetricVersion)
+class MetricVersionAdmin(admin.ModelAdmin):
+    list_display = ('metric', 'number', 'label', 'status', 'total_values', 'total_times', 'created_at', 'activated_at')
+    list_filter = ('metric', 'status')
+    search_fields = ('metric__name', 'metric__code', 'label')
+    list_select_related = ('metric',)
+    ordering = ['metric', '-number']
+
+    # Versions are created by snapshot uploads only
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(PredictorConfig)

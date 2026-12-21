@@ -4,6 +4,7 @@ from typing import Optional, TypedDict
 
 import h3
 from django.contrib.postgres.fields import ArrayField
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
 from django.db import IntegrityError, models
 from clickhouse_backend import models as clickhouse_models
@@ -12,7 +13,8 @@ from django_lifecycle import BEFORE_UPDATE, LifecycleModelMixin, hook
 from django_lifecycle.conditions import WhenFieldHasChanged
 from rest_framework.fields import MaxValueValidator, MinValueValidator
 
-from src.metrics.managers import MetricValueManager
+from src.metrics.managers import MetricGroupManager, MetricManager, MetricValueManager
+from src.metrics.querysets import KEY_SEPARATOR
 from src.utils.database_features import RealField
 from src.utils.datetime import clean_time_field
 
@@ -22,6 +24,53 @@ class PredictionResult(TypedDict):
     yhat: float
     yhat_upper: float
     yhat_lower: float
+
+
+class toYear(clickhouse_models.toYYYYMM):
+    """
+    ClickHouse toYear(time, timezone), used in the partition key of MetricValue (django-clickhouse-backend only
+    provides toYYYYMM and similar). The SQL function name is the class name.
+    """
+    output_field = clickhouse_models.UInt16Field()
+
+
+class MetricGroup(models.Model):
+    """
+    Model to group related metrics under the same concept.
+    For example, the group "RM0" contains one metric per species (Aedes albopictus, Anopheles, etc.).
+    """
+    name = models.CharField(
+        max_length=255,
+        unique=True, null=False, blank=False,
+        verbose_name=_('Name'),
+        help_text=_('The name of the metric group.')
+    )
+    code = models.SlugField(
+        max_length=32,
+        unique=True, null=False, blank=False,
+        verbose_name=_('Code'),
+        help_text=_('The code of the metric group, used for identification purposes. Example: sampling_effort.'),
+    )
+    description = models.TextField(
+        null=False, blank=True, default='',
+        verbose_name=_('Description'),
+        help_text=_('The description of the metric group.')
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = MetricGroupManager()
+
+    class Meta:
+        ordering = ['name']
+        verbose_name = _('Metric Group')
+        verbose_name_plural = _('Metric Groups')
+
+    def __str__(self):
+        return self.name
+
+    def natural_key(self):
+        return (self.code,)
 
 
 class Metric(models.Model):
@@ -36,17 +85,52 @@ class Metric(models.Model):
         DAILY = 1, _('Daily')
         HOURLY = 2, _('Hourly')
 
+    class SpatialCoverage(models.IntegerChoices):
+        """
+        Which cells every upload has to contain.
+        """
+        FULL = 1, _('Full')
+        SPARSE = 2, _('Sparse')
+
+    class SpatialAggregation(models.IntegerChoices):
+        """
+        How the values of several cells are combined into one.
+        """
+        MEAN = 1, _('Mean')
+        SUM = 2, _('Sum')
+        PROBABILITY_UNION = 3, _('Probability union')
+
+    group = models.ForeignKey(
+        MetricGroup,
+        on_delete=models.SET_NULL,
+        related_name='metrics',
+        null=True, blank=True,
+        verbose_name=_('Group'),
+        help_text=_('The group the metric belongs to, if any.')
+    )
     name = models.CharField(
         max_length=255,
-        unique=True, null=False, blank=False,
+        null=False, blank=False,
         verbose_name=_('Name'),
-        help_text=_('The name of the metric.')
+        help_text=_('The name of the metric. Unique within its group.')
     )
     code = models.SlugField(
         max_length=32,
-        unique=True, null=False, blank=False,
+        null=False, blank=False,
         verbose_name=_('Code'),
-        help_text=_('The code of the metric, used for identification purposes. Example: bites.'),
+        help_text=_('The code of the metric, used for identification purposes. Unique within its group. '
+                    'Example: aedes_albopictus.'),
+    )
+    description = models.TextField(
+        null=False, blank=True, default='',
+        verbose_name=_('Description'),
+        help_text=_('The description of the metric.')
+    )
+    unit = models.CharField(
+        max_length=64,
+        null=False, blank=True, default='',
+        verbose_name=_('Unit'),
+        help_text=_('The unit of the values. Example: probability, participants. Empty if dimensionless.')
     )
     time_dimension_step = models.PositiveSmallIntegerField(
         choices=TimeDimensionStepType.choices,
@@ -68,16 +152,213 @@ class Metric(models.Model):
         help_text=_('The H3 resolution of the metric. This is used to determine the H3 index of the metric.'),
         validators=[MinValueValidator(0), MaxValueValidator(15)]
     )
+    spatial_coverage = models.PositiveSmallIntegerField(
+        choices=SpatialCoverage.choices,
+        null=False, blank=False,
+        default=SpatialCoverage.FULL,
+        verbose_name=_('Spatial Coverage'),
+        help_text=_('Full: every upload must contain exactly the spatial dimensions of the metric. '
+                    'Sparse: an upload can contain any cell, and its spatial dimensions are created when missing.')
+    )
+    fill_value = models.FloatField(
+        null=True, blank=True,
+        verbose_name=_('Fill Value'),
+        help_text=_('Only for sparse metrics. The value of the cells that are absent from a time that has data. '
+                    'If null, absent cells are unknown.')
+    )
+    spatial_aggregation = models.PositiveSmallIntegerField(
+        choices=SpatialAggregation.choices,
+        null=False, blank=False,
+        default=SpatialAggregation.MEAN,
+        verbose_name=_('Spatial Aggregation'),
+        help_text=_('How the values of several cells are combined. Probability union is 1 - prod(1 - value), '
+                    'for values that are independent probabilities.')
+    )
+    is_rasterized = models.BooleanField(
+        null=False, blank=False,
+        default=True,
+        verbose_name=_('Is Rasterized'),
+        help_text=_('Whether a raster is generated for every uploaded time.')
+    )
+    active_version = models.PositiveIntegerField(
+        null=False, blank=False,
+        default=0,
+        editable=False,
+        verbose_name=_('Active Version'),
+        help_text=_('The version of the values that is served. 0 for metrics that were never uploaded as a snapshot.')
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    # Fields that define how the stored values are interpreted. They cannot change once the metric has data.
+    LOCKED_FIELDS_WITH_DATA = ('h3_resolution', 'time_dimension_step', 'spatial_coverage')
+
+    objects = MetricManager()
+
     class Meta:
+        constraints = [
+            # A NULL group counts as a value, so codes and names are also unique among ungrouped metrics.
+            models.UniqueConstraint(
+                fields=['group', 'code'],
+                nulls_distinct=False,
+                name='metric_unique_group_code',
+                violation_error_message=_('A metric with this code already exists in this group.'),
+            ),
+            models.UniqueConstraint(
+                fields=['group', 'name'],
+                nulls_distinct=False,
+                name='metric_unique_group_name',
+                violation_error_message=_('A metric with this name already exists in this group.'),
+            ),
+            models.CheckConstraint(
+                # Reserved, since rasters are stored in "<storage path>/rasters/"
+                condition=~models.Q(code='rasters'),
+                name='metric_code_not_reserved',
+                violation_error_message=_('The code "rasters" is reserved.'),
+            ),
+            models.CheckConstraint(
+                # 2 is SpatialCoverage.SPARSE (not reachable from here)
+                condition=models.Q(fill_value__isnull=True) | models.Q(spatial_coverage=2),
+                name='metric_fill_value_only_if_sparse',
+                violation_error_message=_('The fill value can only be set for sparse metrics.'),
+            ),
+            models.CheckConstraint(
+                # 3 is SpatialAggregation.PROBABILITY_UNION (not reachable from here)
+                condition=(
+                    models.Q(fill_value__isnull=True)
+                    | ~models.Q(spatial_aggregation=3)
+                    | models.Q(fill_value__gte=0, fill_value__lte=1)
+                ),
+                name='metric_fill_value_is_probability',
+                violation_error_message=_('The fill value must be between 0 and 1 for probability union metrics.'),
+            ),
+        ]
         ordering = ['-created_at']
         verbose_name = _('Metric')
         verbose_name_plural = _('Metrics')
 
     def __str__(self):
         return self.name
+
+    def natural_key(self):
+        return (self.group.code if self.group_id else None, self.code)
+    natural_key.dependencies = ['metrics.metricgroup']
+
+    @property
+    def key(self) -> str:
+        """
+        Identifies the metric across groups: "<group code>.<code>", or "<code>" if the metric has no group.
+        """
+        if self.group_id is None:
+            return self.code
+        return f"{self.group.code}{KEY_SEPARATOR}{self.code}"
+
+    @property
+    def storage_path(self) -> str:
+        """
+        The folder of the metric files in the S3 bucket: "<group code>/<code>", or "<code>" without group.
+        """
+        if self.group_id is None:
+            return self.code
+        return f"{self.group.code}/{self.code}"
+
+    def has_data(self) -> bool:
+        return self.pk is not None and self.time_dimensions.exists()
+
+    def _check_locked_fields(self):
+        if self._state.adding or self.pk is None:
+            return
+        stored = Metric.objects.filter(pk=self.pk).values(*self.LOCKED_FIELDS_WITH_DATA).first()
+        if stored is None:
+            return
+        changed = [field for field, value in stored.items() if getattr(self, field) != value]
+        if changed and self.has_data():
+            raise DjangoValidationError({
+                field: _('It cannot be changed once the metric has data.') for field in changed
+            })
+
+    def clean(self):
+        super().clean()
+        self._check_locked_fields()
+
+    def save(self, *args, **kwargs):
+        self._check_locked_fields()
+        super().save(*args, **kwargs)
+
+
+class MetricVersion(models.Model):
+    """
+    Model to store each snapshot upload of a metric: a complete set of values that replaces the previous one.
+    """
+    class Status(models.IntegerChoices):
+        LOADING = 1, _('Loading')
+        ACTIVE = 2, _('Active')
+        SUPERSEDED = 3, _('Superseded')
+        FAILED = 4, _('Failed')
+
+    metric = models.ForeignKey(
+        Metric,
+        on_delete=models.CASCADE,
+        related_name='versions',
+        verbose_name=_('Metric'),
+        help_text=_('The metric of the version.')
+    )
+    number = models.PositiveIntegerField(
+        null=False, blank=False,
+        verbose_name=_('Number'),
+        help_text=_('The number of the version, stored with every value of the metric. It starts at 1.')
+    )
+    label = models.CharField(
+        max_length=255,
+        null=False, blank=True, default='',
+        verbose_name=_('Label'),
+        help_text=_('Identifies the source of the data. Example: the release of the dataset (v2026-12-03).')
+    )
+    status = models.PositiveSmallIntegerField(
+        choices=Status.choices,
+        null=False, blank=False,
+        default=Status.LOADING,
+        verbose_name=_('Status'),
+        help_text=_('Loading, active (the one served), superseded (by a later version) or failed.')
+    )
+    allow_data_loss = models.BooleanField(
+        null=False, blank=False,
+        default=False,
+        verbose_name=_('Allow Data Loss'),
+        help_text=_('Whether the version can have much fewer values or times than the active one.')
+    )
+    total_values = models.PositiveIntegerField(
+        null=True, blank=True,
+        verbose_name=_('Total Values'),
+        help_text=_('The number of values of the version.')
+    )
+    total_times = models.PositiveIntegerField(
+        null=True, blank=True,
+        verbose_name=_('Total Times'),
+        help_text=_('The number of times of the version.')
+    )
+    error = models.TextField(
+        null=False, blank=True, default='',
+        verbose_name=_('Error'),
+        help_text=_('Why the version failed.')
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    activated_at = models.DateTimeField(
+        null=True, blank=True,
+        verbose_name=_('Activated At'),
+        help_text=_('When the version started being served.')
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['metric', 'number'], name='metric_version_unique_number'),
+        ]
+        ordering = ['metric', '-number']
+        verbose_name = _('Metric Version')
+        verbose_name_plural = _('Metric Versions')
+
+    def __str__(self):
+        return f"Version {self.number} of the metric {self.metric_id}"
 
 
 class PredictorConfig(models.Model):
@@ -153,6 +434,12 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
         null=False, blank=True,
         verbose_name=_('Time'),
         help_text=_('The time in which the raw value was recorded. Maximum precision is one minute.'),
+    )
+    version = clickhouse_models.UInt32Field(
+        null=False, blank=True,
+        default=0,
+        verbose_name=_('Version'),
+        help_text=_('The version of the metric the value belongs to. Only the active version of the metric is served.'),
     )
     value = clickhouse_models.Float32Field(
         null=True, blank=True,
@@ -270,6 +557,11 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
             raise ValidationError(
                 "Either 'value' or 'predicted_value' must be provided."
             )
+        if (
+            metric.spatial_aggregation == Metric.SpatialAggregation.PROBABILITY_UNION
+            and self.value is not None and not 0 <= self.value <= 1
+        ):
+            raise ValidationError("The value must be between 0 and 1 for probability union metrics.")
         if self._state.adding or self.has_changed(field_name='time'):
             self.time = clean_time_field(self.time, metric)
 
@@ -292,15 +584,18 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
             if "update_fields" not in kwargs:
                 kwargs["update_fields"] = [
                     f.name for f in self._meta.fields
-                    if f.name not in ("time", "metric_id", "h3_index", "id")
+                    if f.name not in ("time", "metric_id", "h3_index", "version", "id")
                 ]
 
         # Check if the metric value already exists
         if is_adding:
+            # Single values are always written to the active version (snapshots are bulk inserted)
+            self.version = self.metric.active_version
             existing = MetricValue.objects.filter(
                 metric_id=self.metric_id,
                 h3_index=self.h3_index,
-                time=self.time
+                time=self.time,
+                version=self.version,
             ).exists()
             if existing:
                 raise IntegrityError(
@@ -316,10 +611,34 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
                 self.refresh_prediction()
 
     class Meta:
+        # How the table is laid out on disk. ClickHouse stores it as immutable data parts, sorted by the sorting key
+        # (order_by) and grouped by the partition key (partition_by). It never merges parts of different partitions.
+        #
+        # - Primary key (metric_id, h3_index, time): the sparse index used to skip data in queries. Every query filters
+        #   by metric_id first, then by cell and/or time. It must be a prefix of the sorting key.
+        # - Sorting key (+ version): a ReplacingMergeTree collapses rows with the same sorting key on merge. With the
+        #   version in it, the rows of a snapshot being loaded never replace the rows of the active version of the
+        #   same cell and time; the old version is removed afterwards with a lightweight delete
+        #   (MetricValueManager.lightweight_delete).
+        # - Partition key (metric_id, year): values are always written, replaced and deleted one metric at a time.
+        #   With metric_id in the partition key, a data part never holds rows of two metrics, so deleting or replacing
+        #   the values of a metric (and the merges that later free the deleted rows) never rewrites the parts of
+        #   another metric. Partitions could also be dropped per metric in the future (e.g. when a metric is deleted).
+        #   The time part is a year because the number of partitions is the number of metrics times the number of
+        #   periods, and ClickHouse recommends coarse partitions: with thousands of them, inserts, merges and server
+        #   startup slow down. A year adds a single partition per metric and year. A finer period (e.g. a month)
+        #   would multiply the partitions (12 per metric and year), and split small metrics (a few thousand values
+        #   per period) into many tiny parts that never merge together, as merges never cross partitions: worse
+        #   compression and more files per query. Its only gain is that queries over a short time range could skip
+        #   more data by partition, which does not make up for those costs. A year of the largest metric (RM0, ~1B
+        #   rows) is still a reasonable partition size.
+        #   Changing the partition key requires rebuilding the table (see migration 0003_metric_versions).
+        # - h3_index bloom filter (indexes): a skip index. It lets the queries that filter by a set of cells skip the
+        #   granules (blocks of index_granularity rows) holding none of them, where the primary key alone cannot.
         engine = clickhouse_models.ReplacingMergeTree(
             primary_key=['metric_id', 'h3_index', 'time'],
-            order_by=['metric_id', 'h3_index', 'time'],
-            partition_by=[clickhouse_models.toYYYYMM('time')],
+            order_by=['metric_id', 'h3_index', 'time', 'version'],
+            partition_by=['metric_id', toYear('time')],
             index_granularity=4096,
             # TODO: Think about add TTL in the future. Either remove data or move it to a different table.
             # Note: For that, use a custom migration since it is not supported by django-clickhouse-backend for now:
@@ -439,7 +758,7 @@ class MetricTimeDimension(LifecycleModelMixin, models.Model):
     def save(self, *args, **kwargs):
         if self._state.adding or self.has_changed(field_name='time'):
             self.time = clean_time_field(self.time, self.metric)
-            self.total_cells = MetricValue.objects.filter(time=self.time, metric_id=self.metric_id).count()
+            self.total_cells = MetricValue.objects.for_metric(self.metric).filter(time=self.time).count()
         super().save(*args, **kwargs)
 
     def __str__(self):

@@ -15,19 +15,29 @@ from rest_framework.viewsets import GenericViewSet
 from rest_framework_nested.viewsets import NestedViewSetMixin
 
 from src.metrics import filters, serializers
-from src.metrics.models import (Metric, MetricSpatialDimension,
+from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension, MetricVersion,
                                 MetricTimeDimension, MetricValue)
 from src.utils.geo import geojson_to_h3_shape
+
+
+class MetricGroupViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
+    """
+    ViewSet for MetricGroup model.
+    """
+    queryset = MetricGroup.objects.prefetch_related('metrics')
+    serializer_class = serializers.MetricGroupSerializer
+    permission_classes = [AllowAny]
+    lookup_url_kwarg = "id"
 
 
 class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
     """
     ViewSet for Metric model.
     """
-    queryset = Metric.objects.all()
+    queryset = Metric.objects.select_related('group')
     serializer_class = serializers.MetricSerializer
     permission_classes = [AllowAny]
-    filterset_class = None
+    filterset_class = filters.MetricFilter
     lookup_url_kwarg = "id"
 
     def get_serializer_class(self):
@@ -43,9 +53,17 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             'id': 'metric_id'
         }
 
+        def get_metric(self) -> Metric:
+            """
+            The metric of the URL (cached), or a 404 error.
+            """
+            if not hasattr(self, '_metric'):
+                self._metric = get_object_or_404(Metric.objects.select_related('group'), pk=self.kwargs.get('id'))
+            return self._metric
+
         def get_serializer_context(self):
             context = super().get_serializer_context()
-            context['metric'] = get_object_or_404(Metric.objects.all(), pk=self.request.data.get('metric_id'))
+            context['metric'] = self.get_metric()
             return context
 
     class MetricValueViewSet(NestedMetricAttributeMixin, ListModelMixin, GenericViewSet):
@@ -56,6 +74,58 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         serializer_class = serializers.MetricValueSerializer
         permission_classes = [AllowAny]
         filterset_class = filters.MetricValueFilter
+
+        def get_queryset(self):
+            queryset = super().get_queryset()
+            if getattr(self, 'swagger_fake_view', False):
+                return queryset
+            # Only the active version of the metric is served
+            return queryset.filter(version=self.get_metric().active_version)
+
+        @extend_schema(
+            responses={
+                202: OpenApiResponse(
+                    description='File accepted for processing',
+                    response=inline_serializer(
+                        name='MetricSnapshotResponse',
+                        fields={
+                            'status': drf_serializers.CharField(),
+                            'task_id': drf_serializers.CharField(),
+                            'version': drf_serializers.IntegerField(),
+                        }
+                    ),
+                )
+            }
+        )
+        @action(
+            methods=['POST'],
+            detail=False,
+            url_path='snapshot',
+            url_name='snapshot',
+            serializer_class=serializers.MetricSnapshotSerializer,
+            authentication_classes=[TokenAuthentication],
+            permission_classes=[IsAuthenticated]
+        )
+        def post_snapshot(self, request, *args, **kwargs):
+            """
+            Action that replaces all the values of a metric with the ones of a file (a snapshot).\n
+
+            The endpoint accepts a **CSV file**, optionally gzipped (".csv.gz"), with the columns **time, h3_index,
+            value**: "time" is an ISO 8601 date or datetime (UTC if it has no timezone), "h3_index" (hexadecimal
+            string) is the H3 index of the cell and "value" (float) is the value for that cell and time.
+            Times cannot be in the future, and they are stored as reanalysis.\n
+
+            The values are loaded as a new version of the metric, which is only served once it is complete and valid,
+            together with its time dimensions. Until then, the previous version is served. Times that are not in the
+            file stop being served. A snapshot that lacks more than a small share of the served values or times is
+            rejected, unless "allow_data_loss" is true.\n
+
+            The response contains the number of the new version, whose status is listed in the versions of the
+            metric.\n
+            """
+            serializer = self.get_serializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            return Response(serializer.save(), status=status.HTTP_202_ACCEPTED)
 
         @extend_schema(
             responses={
@@ -139,12 +209,12 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         def aggregate_by_geometry(self, request, *args, **kwargs):
             """
             Action that filters metric values by a given geometry (Polygon or MultiPolygon)
-            and aggregate its values by h3_index.
+            and aggregate its values by time, with the spatial aggregation of the metric (mean, sum, etc.).
             The geometry should be provided in the request body as GeoJSON format.
             """
             # TODO: Check permissions, maybe we don't want to allow any user to filter by geometry
             # Validate that metric exists
-            metric = get_object_or_404(Metric.objects.all(), pk=kwargs.get('id'))
+            metric = self.get_metric()
 
             # Validate geometry
             req_serializer = serializers.GeoJSONModelSerializer(data=request.data)
@@ -173,7 +243,15 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
                 qs = filterset.qs
 
             # Aggregate by time
-            qs = qs.aggregate_mean_by_time()
+            times = None
+            if metric.fill_value is not None:
+                # Times without cells are failed or ongoing uploads: their values are unknown, so they aren't filled
+                times_qs = MetricTimeDimension.objects.filter(metric=metric, total_cells__gt=0)
+                times_filterset = filters.MetricValueFilterByPolygon(request.query_params, queryset=times_qs)
+                if times_filterset.is_valid():
+                    times_qs = times_filterset.qs
+                times = times_qs.values_list('time', flat=True)
+            qs = qs.aggregate_by_time(metric, n_cells=len(h3_indexes), times=times)
 
             # Wrap response
             response_data = {
@@ -195,6 +273,14 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         permission_classes = [AllowAny]
         lookup_field = 'h3_index'  # the actual model field
         # lookup_url_kwarg = 'h3_index'  # matches the router kwarg name
+
+    class MetricVersionViewSet(NestedMetricAttributeMixin, ListModelMixin, GenericViewSet):
+        """
+        ViewSet for MetricVersion model: the snapshot uploads of a metric.
+        """
+        queryset = MetricVersion.objects.all()
+        serializer_class = serializers.MetricVersionSerializer
+        permission_classes = [AllowAny]
 
     class MetricTimeDimensionViewSet(NestedMetricAttributeMixin, ListModelMixin, GenericViewSet):
         """

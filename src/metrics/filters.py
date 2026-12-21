@@ -6,6 +6,23 @@ from src.metrics import models
 import h3
 
 
+class MetricFilter(filters.FilterSet):
+    """
+    Filter for Metric model.
+    """
+    group_code = filters.CharFilter(field_name='group__code', label='Group code', required=False)
+    key = filters.CharFilter(
+        method='filter_key', required=False,
+        label='Key: "<group code>.<code>", or "<code>" for a metric without group')
+
+    def filter_key(self, queryset, name, value):
+        return queryset.filter_by_key(value)
+
+    class Meta:
+        model = models.Metric
+        fields = ['group', 'group_code', 'code', 'key']
+
+
 class MetricValueFilter(filters.FilterSet):
     """
     Filter for MetricValue model.

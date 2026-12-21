@@ -1,0 +1,90 @@
+# AGENTS.md
+
+This file provides guidance to AI coding agents (Claude Code, Codex, etc.) when working with code in this repository.
+
+## Overview
+
+Metrics API of Mosquito Alert: a Django 5.2 / DRF backend that ingests H3-indexed metric values (e.g. bite index) from CSV files, serves them as time series, and rasterizes them into map layers. PostgreSQL holds metadata, ClickHouse holds the values, RustFS (S3-compatible) holds the rasters, and Redis is the cache and Celery broker.
+
+Detailed docs are in the engineering wiki, under `Metrics/`: `Apps/Metrics.md` for models, views and tasks; `Metrics.md` for services and nginx. See "Wiki pages to keep in sync" below.
+
+## Commands
+
+Everything runs in Docker Compose. The Makefile uses `docker-compose.local.yml` unless `PRODUCTION=true` is set (it also loads `.env`).
+
+```bash
+make start         # up -d --force-recreate; the api container migrates both databases, then runserver on :8000
+make logs
+make shell         # bash in a new api container
+make psql          # PostgreSQL shell
+make dbshell_olap  # ClickHouse shell
+make help
+```
+
+Tests (pytest, `project.settings.test`) need `db` and `olap`. `run` starts `db` by itself but not `olap`, so start that first. `src/utils/tests` needs no services:
+
+```bash
+docker compose -f docker-compose.local.yml up -d olap
+docker compose -f docker-compose.local.yml run --rm -e DEBUG=False -e DJANGO_SETTINGS_MODULE=project.settings.test api pytest
+docker compose -f docker-compose.local.yml run --rm -e DEBUG=False -e DJANGO_SETTINGS_MODULE=project.settings.test api pytest src/metrics/tests/test_api.py
+docker compose -f docker-compose.local.yml run --rm -e DEBUG=False -e DJANGO_SETTINGS_MODULE=project.settings.test api pytest src/metrics/tests/test_models.py -k test_duplicate_key
+```
+
+The `-e` overrides are required because the container environment takes precedence over `pytest.ini` and loads the local settings; Silk then breaks the query-count tests. `pytest.ini` sets `--reuse-db`; pass `--create-db` after changing migrations. No linter is configured.
+
+Migrations must be applied to each database:
+
+```bash
+python manage.py makemigrations
+python manage.py migrate
+python manage.py migrate --database clickhouse
+```
+
+`make db_backup` / `make db_restore` take `DB_TYPE=postgres|olap|s3` (backup also `all`); parameters are in `README.md`. Stop `api`, `worker` and `worker_flower` before restoring.
+
+A new metric needs its spatial dimensions loaded before any upload is accepted: `python manage.py create_spatial_dimensions <metric_id> <csv>` (column `h3_index`).
+
+Pushing a `v*` tag builds and publishes the production image to ghcr.io. That workflow does not run tests.
+
+## Architecture
+
+### Two databases
+
+`project/dbrouters.py` sends every `ClickhouseModel` subclass to the `clickhouse` connection and everything else to `default`. `MetricValue` is the only ClickHouse model. Consequences:
+
+- **No foreign keys or cascades.** `MetricValue` stores `metric_id`, `h3_index` and `time`; its `metric`, `spatial_dimension` and `time_dimension` properties each query PostgreSQL. Deleting a `Metric` or a dimension does not delete its values.
+- **The key `(metric_id, h3_index, time)` cannot be updated.** `save()` excludes those fields from updates. The table is a `ReplacingMergeTree`, so duplicates are only collapsed on merge; uniqueness is enforced by a check in `save()`, which `bulk_create` skips.
+- **The default manager hides rows with `value IS NULL`** (`MetricValueManager.get_queryset`), so prediction-only rows are invisible through `objects`.
+- **Tests that touch `MetricValue` or `MetricTimeDimension`** need `@pytest.mark.django_db(databases=['default', 'clickhouse'])`; `MetricTimeDimension.save()` counts values in ClickHouse on creation. Test settings add a ClickHouse mutation setting.
+
+`RealField` and `ArrayField` on the dimension models are PostgreSQL-only.
+
+### Ingestion pipeline
+
+1. `POST /api/v2/metrics/{id}/values/batch/` (token auth) receives one CSV per timestamp, named `{reanalysis|forecast}_<ISO date[time]>.csv`, with columns `h3_index,value`. `MetricFileSerializer` validates it, taking type and time from the filename. Only forecasts may be in the future.
+2. The file is written to `SHARED_TEMP_DIR`, a volume shared by `api` and `worker`, and `create_metric_values` (Celery) is queued. The response is 202 with a task ID to poll at `/api/v2/tasks/{id}/status/`.
+3. The task upserts the `MetricTimeDimension`. If one already existed, all its values are deleted and replaced. Type can change from forecast to reanalysis but not back.
+4. The set of `h3_index` in the CSV must **exactly equal** the metric's `MetricSpatialDimension` rows, otherwise the task fails.
+5. Values are bulk inserted, the count is verified, and `rasterize_cells_for_time_dimension` is queued. It writes a Cloud Optimized GeoTIFF in EPSG:3857 to `<metric code>/rasters/<YYYY-MM-DDTHH:MM>.tiff` in the S3 bucket.
+
+Times are truncated to the metric's step (`clean_time_field`) and H3 cells must match the metric's `h3_resolution`. Prediction is not implemented: `refresh_prediction()` is a no-op, although the fields, `PredictorConfig` and progress counters exist.
+
+### API conventions
+
+- All URLs are under `/api/v2/` (prefix set in `project/urls.py`): ReDoc at the root, plus `admin/` and `schema/openapi.yml`. Swagger and Silk are only routed when `DEBUG` is on. Nginx additionally serves `/api/v2/tiles/` from S3.
+- Values, spatial and time dimensions are viewsets nested inside `MetricViewSet`. The custom routers in `src/metrics/routers.py` make the parent lookup kwarg plain `id`.
+- The OpenAPI schema feeds the published TypeScript SDK (`metrics-typescript-sdk`), so treat schema and `operation_id` changes as public API changes. The schema is pinned to 3.0.3 for the generator.
+- `page_size=-1` disables pagination (`src/utils/pagination.py`).
+- Errors use the `drf_standardized_errors` format.
+
+## Wiki pages to keep in sync
+
+Paths are relative to the engineering wiki. After a change in this repo, check the matching pages:
+
+| When you change                                           | Check                                                                       |
+| --------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Models, serializers, views, Celery tasks, ingestion rules | `Metrics/Apps/Metrics.md`, `Metrics/Apps/Tasks.md`, `Metrics/Apps/Utils.md` |
+| docker-compose files, nginx, Makefile, env vars, services | `Metrics/Metrics.md`                                                        |
+| requirements, dependencies                                | `Metrics/Requirements.md`                                                   |
+| OpenAPI schema or `operation_id`                          | `Metrics/Apps/Metrics.md`, `SDK Generator.md`                               |
+| Release or deploy workflow                                | `Platform Infraestructure/Services deployment.md`                           |

@@ -132,6 +132,13 @@ CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
 
 
+# * METRICS
+# ------------------------------------------------------------------------------
+# Maximum share of values or times that a snapshot can lose compared with the active version, unless the upload
+# allows it explicitly. It protects against truncated or incomplete files.
+METRICS_SNAPSHOT_MAX_LOSS = float(os.getenv('METRICS_SNAPSHOT_MAX_LOSS', '0.01'))
+
+
 # * URLS
 # ------------------------------------------------------------------------------
 # https://docs.djangoproject.com/en/dev/ref/settings/#root-urlconf

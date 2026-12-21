@@ -1,8 +1,12 @@
+import logging
+import re
 from collections import defaultdict
 from django.db import connections, router, transaction
 from django.db.models import Manager
 
 from src.metrics.querysets import MetricQuerySet, MetricValueQuerySet
+
+logger = logging.getLogger(__name__)
 
 
 class MetricGroupManager(Manager):
@@ -62,6 +66,61 @@ class MetricValueManager(Manager):
 
     def for_metric(self, metric):
         return self.get_queryset().for_metric(metric)
+
+    def _partitions(self, cursor, table: str) -> list[tuple[int, str]]:
+        """The (metric ID, partition ID) of the data parts of the table, from ClickHouse's system.parts."""
+        cursor.execute(
+            'SELECT DISTINCT partition, partition_id FROM system.parts '
+            'WHERE database = currentDatabase() AND table = %s AND active',
+            [table]
+        )
+        partitions = []
+        for partition, partition_id in cursor.fetchall():
+            # The partition key is (metric_id, toYear(time)), shown as "(1,2025)"
+            match = re.match(r'^\((\d+),', partition)
+            if match:
+                partitions.append((int(match.group(1)), partition_id))
+        return partitions
+
+    @staticmethod
+    def _drop_partition(cursor, quoted_table: str, partition_id: str):
+        cursor.execute(f'ALTER TABLE {quoted_table} DROP PARTITION ID %s', [partition_id])
+
+    def stored_metric_ids(self) -> set[int]:
+        """The IDs of the metrics that have values in ClickHouse (from the partitions, without reading the rows)."""
+        connection = connections[router.db_for_write(self.model)]
+        with connection.cursor() as cursor:
+            return {metric_id for metric_id, _ in self._partitions(cursor, self.model._meta.db_table)}
+
+    def delete_metric(self, metric_id: int) -> int:
+        """
+        Deletes all the values of a metric (every version), for a metric that was deleted. Returns the number of
+        partitions dropped.
+
+        The table is partitioned by metric and year, so the values of a metric are whole partitions, which are
+        dropped ("ALTER TABLE ... DROP PARTITION"): their files are removed at once, without reading or rewriting
+        any row, unlike lightweight_delete (rows hidden, disk freed later by merges) or a mutation.
+
+        ClickHouse refuses to drop a partition larger than max_partition_size_to_drop (50 GB by default); the rows
+        of such a partition are deleted with lightweight_delete instead.
+        """
+        connection = connections[router.db_for_write(self.model)]
+        table = self.model._meta.db_table
+        quoted_table = connection.ops.quote_name(table)
+        dropped = 0
+        with connection.cursor() as cursor:
+            for partition_metric_id, partition_id in self._partitions(cursor, table):
+                if partition_metric_id != metric_id:
+                    continue
+                try:
+                    self._drop_partition(cursor, quoted_table, partition_id)
+                    dropped += 1
+                except Exception:
+                    logger.exception(
+                        f"Could not drop the partition {partition_id} of the metric {metric_id}; "
+                        f"deleting its rows instead.")
+                    self.lightweight_delete(metric_id)
+        return dropped
 
     def lightweight_delete(self, metric_id: int, version: int = None, version_lt: int = None, time=None):
         """

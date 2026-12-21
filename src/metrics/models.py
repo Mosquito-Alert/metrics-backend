@@ -3,17 +3,18 @@ from datetime import datetime
 from typing import Optional, TypedDict
 
 import h3
+from clickhouse_backend import models as clickhouse_models
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError as DjangoValidationError
-from rest_framework.exceptions import ValidationError
 from django.db import IntegrityError, models
-from clickhouse_backend import models as clickhouse_models
 from django.utils.translation import gettext_lazy as _
 from django_lifecycle import BEFORE_UPDATE, LifecycleModelMixin, hook
 from django_lifecycle.conditions import WhenFieldHasChanged
+from rest_framework.exceptions import ValidationError
 from rest_framework.fields import MaxValueValidator, MinValueValidator
 
-from src.metrics.managers import MetricGroupManager, MetricManager, MetricValueManager
+from src.metrics.managers import (MetricGroupManager, MetricManager,
+                                  MetricValueManager)
 from src.metrics.querysets import KEY_SEPARATOR
 from src.utils.database_features import RealField
 from src.utils.datetime import clean_time_field
@@ -176,7 +177,7 @@ class Metric(models.Model):
     )
     is_rasterized = models.BooleanField(
         null=False, blank=False,
-        default=True,
+        default=False,
         verbose_name=_('Is Rasterized'),
         help_text=_('Whether a raster is generated for every uploaded time.')
     )

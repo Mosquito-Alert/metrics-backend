@@ -1,5 +1,5 @@
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import h3
 import numpy as np
@@ -268,10 +268,15 @@ def validate_snapshot_data_loss(df: pd.DataFrame, metric: models.Metric):
 def activate_metric_version(version: models.MetricVersion, df: pd.DataFrame) -> bool:
     """
     Makes the version the served one and replaces the time dimensions of the metric, in one transaction.
-    Returns False if a later version was activated meanwhile.
+    Returns False if the version is not loading anymore (e.g. it was marked as failed for being stale), or if a later
+    version was activated meanwhile.
     """
     with transaction.atomic():
+        # The metric lock serializes the activations and the clean up of stale versions (fail_stale_metric_versions)
         metric = models.Metric.objects.select_for_update().get(pk=version.metric_id)
+        version.refresh_from_db(fields=['status'])
+        if version.status != models.MetricVersion.Status.LOADING:
+            return False
         if metric.active_version > version.number:
             version.status = models.MetricVersion.Status.SUPERSEDED
             version.save(update_fields=['status'])
@@ -304,6 +309,44 @@ def activate_metric_version(version: models.MetricVersion, df: pd.DataFrame) -> 
     return True
 
 
+def fail_stale_metric_versions(metric_id: int = None, max_age: timedelta = None, exclude_version_id: int = None,
+                               dry_run: bool = False) -> list[models.MetricVersion]:
+    """
+    Marks as failed the versions that are still loading after max_age (METRICS_SNAPSHOT_STALE_HOURS by default), and
+    deletes their values. Their load died without finishing (e.g. the worker was killed), so nothing else would.
+
+    A version is only known to be stuck by its age: a load that is just slow is also loading. If one of them was
+    still running, it is not activated (see activate_metric_version) and deletes its values when it finishes.
+    """
+    if max_age is None:
+        max_age = timedelta(hours=settings.METRICS_SNAPSHOT_STALE_HOURS)
+    stale = models.MetricVersion.objects.filter(
+        status=models.MetricVersion.Status.LOADING, created_at__lt=datetime.now(timezone.utc) - max_age)
+    if metric_id is not None:
+        stale = stale.filter(metric_id=metric_id)
+    if exclude_version_id is not None:
+        stale = stale.exclude(pk=exclude_version_id)
+    stale = list(stale.select_related('metric'))
+    if dry_run:
+        return stale
+
+    failed = []
+    for version in stale:
+        with transaction.atomic():
+            models.Metric.objects.select_for_update().get(pk=version.metric_id)
+            updated = models.MetricVersion.objects.filter(
+                pk=version.pk, status=models.MetricVersion.Status.LOADING
+            ).update(
+                status=models.MetricVersion.Status.FAILED,
+                error=f"Stale: still loading after {max_age}. Its load did not finish (e.g. the worker was killed).",
+            )
+        if updated:
+            models.MetricValue.objects.lightweight_delete(version.metric_id, version=version.number)
+            print(f"Version {version.number} of the metric {version.metric.key} was stale: marked as failed.")
+            failed.append(version)
+    return failed
+
+
 @shared_task
 def create_metric_snapshot(file_path: str, version_id: int):
     """
@@ -313,8 +356,17 @@ def create_metric_snapshot(file_path: str, version_id: int):
     """
     version = models.MetricVersion.objects.select_related('metric__group').get(id=version_id)
     metric = version.metric
+    if version.status != models.MetricVersion.Status.LOADING:
+        # E.g. it waited in the queue so long that it was marked as failed for being stale
+        clean_file(file_path)
+        print(f"Version {version.number} of the metric {metric.key} is not loading anymore: skipped.")
+        return {"version": version.number, "status": models.MetricVersion.Status(version.status).name.lower()}
+
     inserted = False
     try:
+        # The earlier loads of the metric that died without finishing (not this one, even if it waited long in the queue)
+        fail_stale_metric_versions(metric_id=metric.id, exclude_version_id=version.id)
+
         try:
             df = read_snapshot_file(file_path, metric)
         finally:
@@ -353,8 +405,9 @@ def create_metric_snapshot(file_path: str, version_id: int):
 
         if not activate_metric_version(version, df):
             models.MetricValue.objects.lightweight_delete(metric.id, version=version.number)
-            print(f"Version {version.number} of the metric {metric.key} was superseded before being activated.")
-            return {"version": version.number, "status": "superseded"}
+            status = models.MetricVersion.Status(version.status).name.lower()
+            print(f"Version {version.number} of the metric {metric.key} was not activated: it is {status}.")
+            return {"version": version.number, "status": status}
     except Exception as e:
         version.status = models.MetricVersion.Status.FAILED
         version.error = str(getattr(e, 'detail', e))[:10000]

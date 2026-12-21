@@ -137,6 +137,9 @@ CELERY_RESULT_BACKEND = REDIS_URL
 # Maximum share of values or times that a snapshot can lose compared with the active version, unless the upload
 # allows it explicitly. It protects against truncated or incomplete files.
 METRICS_SNAPSHOT_MAX_LOSS = float(os.getenv('METRICS_SNAPSHOT_MAX_LOSS', '0.01'))
+# Hours after which a snapshot still loading is considered stuck (its task died, e.g. the worker ran out of memory):
+# it is marked as failed and its values are deleted. A snapshot of millions of values loads in a few minutes.
+METRICS_SNAPSHOT_STALE_HOURS = float(os.getenv('METRICS_SNAPSHOT_STALE_HOURS', '6'))
 
 
 # * URLS

@@ -332,3 +332,117 @@ def test_metrics_have_separate_parts(tmp_path):
                        "FROM system.parts WHERE table = 'metrics_metricvalue' AND database = currentDatabase() "
                        "AND active GROUP BY partition")
         assert all(len(metrics) == 1 for _, metrics in cursor.fetchall())
+
+
+def loading_version(metric, number, hours_ago, values=()):
+    """A version still loading, created hours ago, with some values already inserted (as a dead load leaves them)."""
+    version = models.MetricVersion.objects.create(metric=metric, number=number)
+    models.MetricVersion.objects.filter(pk=version.pk).update(
+        created_at=datetime.now(timezone.utc) - timedelta(hours=hours_ago))
+    models.MetricValue.objects.get_queryset().bulk_create([
+        models.MetricValue(metric_id=metric.id, h3_index=CELLS[cell], time=utc(day), value=value, version=number)
+        for day, cell, value in values
+    ])
+    return version
+
+
+def status_of(version):
+    version.refresh_from_db()
+    return version.status
+
+
+@pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
+class TestStaleVersions:
+    @pytest.fixture(autouse=True)
+    def stale_hours(self, settings):
+        settings.METRICS_SNAPSHOT_STALE_HOURS = 6
+
+    def test_fails_stale_versions_and_deletes_their_values(self, tmp_path, sparse):
+        load(sparse, tmp_path, BASE)
+        stale = loading_version(sparse, 2, hours_ago=7, values=[(DAY1, 0, 99)])
+        recent = loading_version(sparse, 3, hours_ago=1, values=[(DAY1, 0, 98)])
+
+        failed = tasks.fail_stale_metric_versions()
+
+        assert [version.pk for version in failed] == [stale.pk]
+        assert status_of(stale) == Status.FAILED
+        assert 'Stale' in models.MetricVersion.objects.get(pk=stale.pk).error
+        assert status_of(recent) == Status.LOADING
+        assert stored_versions(sparse) == {1, 3}
+        # The active version is untouched
+        assert served(sparse) == {(DAY1, 0, 1), (DAY1, 1, 2), (DAY2, 0, 3), (DAY3, 2, 4)}
+
+    def test_filters_by_metric_and_dry_run(self, sparse):
+        other = create_metric(name='Other', code='other', spatial_coverage=Coverage.SPARSE)
+        mine = loading_version(sparse, 1, hours_ago=7, values=[(DAY1, 0, 1)])
+        theirs = loading_version(other, 1, hours_ago=7)
+
+        assert [v.pk for v in tasks.fail_stale_metric_versions(metric_id=sparse.id, dry_run=True)] == [mine.pk]
+        assert status_of(mine) == Status.LOADING
+        assert stored_versions(sparse) == {1}
+
+        tasks.fail_stale_metric_versions(metric_id=sparse.id)
+        assert (status_of(mine), status_of(theirs)) == (Status.FAILED, Status.LOADING)
+
+    def test_a_new_snapshot_cleans_the_stale_versions_of_its_metric(self, tmp_path, sparse):
+        other = create_metric(name='Other', code='other', spatial_coverage=Coverage.SPARSE)
+        stale = loading_version(sparse, 1, hours_ago=7, values=[(DAY1, 0, 99)])
+        theirs = loading_version(other, 1, hours_ago=7)
+
+        version = load(sparse, tmp_path, BASE)
+
+        assert (status_of(stale), status_of(version), status_of(theirs)) == (
+            Status.FAILED, Status.ACTIVE, Status.LOADING)
+        assert stored_versions(sparse) == {2}
+
+    def test_a_snapshot_that_waited_long_in_the_queue_is_not_its_own_stale_version(self, tmp_path, sparse):
+        path = tmp_path / 'snapshot.csv'
+        path.write_text('\n'.join(['time,h3_index,value', *BASE]) + '\n')
+        version = loading_version(sparse, 1, hours_ago=7)
+        with patch.object(tasks.rasterize_cells_for_time_dimension, 'delay'):
+            tasks.create_metric_snapshot(file_path=str(path), version_id=version.id)
+        assert status_of(version) == Status.ACTIVE
+
+    def test_a_version_marked_as_failed_meanwhile_is_not_activated(self, tmp_path, sparse):
+        load(sparse, tmp_path, BASE)
+
+        # The load was slow, not dead: it is marked as failed while it inserts its values
+        def fail_meanwhile(version, df):
+            tasks.fail_stale_metric_versions(max_age=timedelta(0))
+            return original(version, df)
+        original = tasks.activate_metric_version
+        with patch.object(tasks, 'activate_metric_version', side_effect=fail_meanwhile):
+            second = load(sparse, tmp_path, rows((DAY1, 0, 10), (DAY1, 1, 20), (DAY2, 0, 30), (DAY3, 2, 40)))
+
+        assert status_of(second) == Status.FAILED
+        assert stored_versions(sparse) == {1}
+        assert served(sparse) == {(DAY1, 0, 1), (DAY1, 1, 2), (DAY2, 0, 3), (DAY3, 2, 4)}
+        assert sparse.active_version == 1
+
+    def test_a_task_of_a_failed_version_is_skipped(self, tmp_path, sparse):
+        path = tmp_path / 'snapshot.csv'
+        path.write_text('\n'.join(['time,h3_index,value', *BASE]) + '\n')
+        version = loading_version(sparse, 1, hours_ago=7)
+        tasks.fail_stale_metric_versions()
+
+        assert tasks.create_metric_snapshot(file_path=str(path), version_id=version.id) == {
+            'version': 1, 'status': 'failed'}
+        assert not path.exists()
+        assert stored_versions(sparse) == set()
+        assert time_dimensions(sparse) == {}
+
+    def test_command(self, sparse):
+        from io import StringIO
+        from django.core.management import call_command
+        stale = loading_version(sparse, 1, hours_ago=3)
+
+        out = StringIO()
+        call_command('fail_stale_metric_versions', '--hours', '2', '--dry-run', stdout=out)
+        assert 'Stale: version 1' in out.getvalue() and status_of(stale) == Status.LOADING
+
+        call_command('fail_stale_metric_versions', stdout=StringIO())  # 6 hours by default: not stale yet
+        assert status_of(stale) == Status.LOADING
+
+        out = StringIO()
+        call_command('fail_stale_metric_versions', '--hours', '2', '--metric', str(sparse.id), stdout=out)
+        assert 'Marked as failed: version 1' in out.getvalue() and status_of(stale) == Status.FAILED

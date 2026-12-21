@@ -102,7 +102,7 @@ class TestMetricFields:
         assert data['spatial_coverage'] == 'full'
         assert data['spatial_aggregation'] == 'mean'
         assert data['fill_value'] is None
-        assert data['is_rasterized'] is True
+        assert data['is_rasterized'] is False
 
     @pytest.mark.parametrize('kwargs', [
         {'fill_value': 0},

@@ -55,6 +55,13 @@ class MetricSerializer(ModelSerializer):
         x.lower() for x in models.Metric.SpatialCoverage.names])
     spatial_aggregation = serializers.ChoiceField(choices=[
         x.lower() for x in models.Metric.SpatialAggregation.names])
+    active_version_label = serializers.SerializerMethodField(
+        help_text='The label of the served version, e.g. the release of the dataset (v2026-12-03). Cite it with the '
+                  'data. Empty if the version has no label, or the metric only has batch uploads (version 0).')
+
+    def get_active_version_label(self, instance) -> str:
+        version = instance.get_active_version()
+        return version.label if version is not None else ''
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
@@ -68,7 +75,7 @@ class MetricSerializer(ModelSerializer):
 
     class Meta:
         model = models.Metric
-        fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'active_version', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
+        fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'active_version', 'active_version_label', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
                   'fill_value', 'spatial_aggregation', 'is_rasterized']
         read_only_fields = ['created_at', 'updated_at']
 

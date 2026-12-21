@@ -268,6 +268,14 @@ class Metric(models.Model):
     def has_data(self) -> bool:
         return self.pk is not None and self.time_dimensions.exists()
 
+    def get_active_version(self) -> Optional['MetricVersion']:
+        """
+        The MetricVersion that is served, or None if the metric only has batch uploads (version 0).
+        """
+        if not self.active_version:
+            return None
+        return self.versions.filter(number=self.active_version).first()
+
     def get_loading_version(self) -> Optional['MetricVersion']:
         """
         The newest version of the metric whose snapshot is still loading, or None. Stale versions (see

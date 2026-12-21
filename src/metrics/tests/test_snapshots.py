@@ -296,7 +296,19 @@ class TestSnapshotEndpoint:
         assert [(x['number'], x['status'], x['total_values']) for x in versions] == [
             (2, 'loading', None), (1, 'active', 4)]
         detail = client.get(reverse('metrics:metrics-detail', args=[sparse.id])).json()
-        assert detail['active_version'] == 1
+        assert (detail['active_version'], detail['active_version_label']) == (1, 'v1')
+
+    def test_active_version_label(self, client, tmp_path, sparse):
+        def label():
+            return client.get(reverse('metrics:metrics-detail', args=[sparse.id])).json()['active_version_label']
+
+        assert label() == ''  # version 0: batch uploads only
+        load(sparse, tmp_path, BASE, label='v2026-12-03')
+        assert label() == 'v2026-12-03'
+        loading_version(sparse, 2, hours_ago=0)  # a version still loading is not served
+        assert label() == 'v2026-12-03'
+        load(sparse, tmp_path, BASE)
+        assert label() == ''  # the served version has no label
 
 
 @pytest.mark.django_db(databases=['default', 'clickhouse'])

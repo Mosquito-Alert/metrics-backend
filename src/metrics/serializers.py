@@ -53,8 +53,8 @@ class MetricSerializer(ModelSerializer):
         x.lower() for x in models.Metric.TimeDimensionStepType.names])
     spatial_coverage = serializers.ChoiceField(choices=[
         x.lower() for x in models.Metric.SpatialCoverage.names])
-    spatial_aggregation = serializers.ChoiceField(choices=[
-        x.lower() for x in models.Metric.SpatialAggregation.names])
+    aggregation = serializers.ChoiceField(choices=[
+        x.lower() for x in models.Metric.Aggregation.names])
     active_version_label = serializers.SerializerMethodField(
         help_text='The label of the served version, e.g. the release of the dataset (v2026-12-03). Cite it with the '
                   'data. Empty if the version has no label, or the metric only has batch uploads (version 0).')
@@ -70,13 +70,13 @@ class MetricSerializer(ModelSerializer):
             for x in models.Metric.TimeDimensionStepType if x.value == instance.time_dimension_step
         ][0]
         ret['spatial_coverage'] = models.Metric.SpatialCoverage(instance.spatial_coverage).name.lower()
-        ret['spatial_aggregation'] = models.Metric.SpatialAggregation(instance.spatial_aggregation).name.lower()
+        ret['aggregation'] = models.Metric.Aggregation(instance.aggregation).name.lower()
         return ret
 
     class Meta:
         model = models.Metric
         fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'active_version', 'active_version_label', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
-                  'fill_value', 'spatial_aggregation', 'is_rasterized']
+                  'fill_value', 'aggregation', 'is_rasterized']
         read_only_fields = ['created_at', 'updated_at']
 
 
@@ -163,14 +163,32 @@ class MetricPredictionSerializer(serializers.ModelSerializer):
         fields = ['value', 'lower_confidence_band', 'upper_confidence_band', 'anomaly_degree']
 
 
-class MetricValueAggregateResponseSerializer(serializers.Serializer):
-    class MetricValueMeanSerializer(serializers.Serializer):
-        time = serializers.DateTimeField()
-        value = serializers.FloatField()
-        prediction = MetricPredictionSerializer(source='*', read_only=True, allow_null=True)
+class MetricValueTimeAggregateSerializer(serializers.Serializer):
+    """
+    The values of the cells of a region at a time, combined with the aggregation of the metric.
+    """
+    time = serializers.DateTimeField()
+    value = serializers.FloatField()
+    prediction = MetricPredictionSerializer(
+        source='*', read_only=True, allow_null=True,
+        help_text='Only for metrics aggregated by mean and without fill value.')
 
-    h3_indexes = serializers.ListField(child=serializers.CharField())
-    values = MetricValueMeanSerializer(many=True)
+
+class MetricValueTimeSeriesSerializer(serializers.Serializer):
+    """
+    The time series of a region.
+    """
+    h3_indexes = serializers.ListField(
+        child=serializers.CharField(), help_text='The cells of the region, at the H3 resolution of the metric.')
+    values = MetricValueTimeAggregateSerializer(many=True, help_text='One value per time, ordered by time.')
+
+
+class MetricValueCellAggregateSerializer(serializers.Serializer):
+    """
+    The values of a cell over a time range, combined with the aggregation of the metric.
+    """
+    h3_index = serializers.CharField()
+    value = serializers.FloatField()
 
 
 class MetricSpatialDimensionSerializer(ModelSerializer):

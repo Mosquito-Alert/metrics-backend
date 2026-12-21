@@ -95,9 +95,9 @@ class Metric(models.Model):
         FULL = 1, _('Full')
         SPARSE = 2, _('Sparse')
 
-    class SpatialAggregation(models.IntegerChoices):
+    class Aggregation(models.IntegerChoices):
         """
-        How the values of several cells are combined into one.
+        How several values of the metric are combined into one: the cells of a region, or the times of a cell.
         """
         MEAN = 1, _('Mean')
         SUM = 2, _('Sum')
@@ -169,13 +169,14 @@ class Metric(models.Model):
         help_text=_('Only for sparse metrics. The value of the cells that are absent from a time that has data. '
                     'If null, absent cells are unknown.')
     )
-    spatial_aggregation = models.PositiveSmallIntegerField(
-        choices=SpatialAggregation.choices,
+    aggregation = models.PositiveSmallIntegerField(
+        choices=Aggregation.choices,
         null=False, blank=False,
-        default=SpatialAggregation.MEAN,
-        verbose_name=_('Spatial Aggregation'),
-        help_text=_('How the values of several cells are combined. Probability union is 1 - prod(1 - value), '
-                    'for values that are independent probabilities.')
+        default=Aggregation.MEAN,
+        verbose_name=_('Aggregation'),
+        help_text=_('How several values are combined into one: the cells of a region (aggregate by time) or the times '
+                    'of a cell (aggregate by cell). Probability union is 1 - prod(1 - value), the probability that '
+                    'at least one happened, for values that are independent probabilities.')
     )
     is_rasterized = models.BooleanField(
         null=False, blank=False,
@@ -226,10 +227,10 @@ class Metric(models.Model):
                 violation_error_message=_('The fill value can only be set for sparse metrics.'),
             ),
             models.CheckConstraint(
-                # 3 is SpatialAggregation.PROBABILITY_UNION (not reachable from here)
+                # 3 is Aggregation.PROBABILITY_UNION (not reachable from here)
                 condition=(
                     models.Q(fill_value__isnull=True)
-                    | ~models.Q(spatial_aggregation=3)
+                    | ~models.Q(aggregation=3)
                     | models.Q(fill_value__gte=0, fill_value__lte=1)
                 ),
                 name='metric_fill_value_is_probability',
@@ -588,7 +589,7 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
                 "Either 'value' or 'predicted_value' must be provided."
             )
         if (
-            metric.spatial_aggregation == Metric.SpatialAggregation.PROBABILITY_UNION
+            metric.aggregation == Metric.Aggregation.PROBABILITY_UNION
             and self.value is not None and not 0 <= self.value <= 1
         ):
             raise ValidationError("The value must be between 0 and 1 for probability union metrics.")

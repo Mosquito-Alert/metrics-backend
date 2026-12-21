@@ -34,6 +34,31 @@ class ProbabilityUnion(Aggregate):
     output_field = FloatField()
 
 
+def combine_values(metric, total: float, n: int, n_expected: int) -> float:
+    """
+    Finishes an aggregate of n values (total is their sum, or their probability union) out of n_expected: the missing
+    ones take the fill value of the metric, if it has one, and means are divided by the number of values.
+    """
+    aggregation = metric.aggregation
+    if metric.fill_value is not None:
+        n_missing = max(n_expected - n, 0)
+        if aggregation == metric.Aggregation.PROBABILITY_UNION:
+            total = 1 - (1 - total) * (1 - metric.fill_value) ** n_missing
+        else:
+            total += metric.fill_value * n_missing
+            n += n_missing
+    if aggregation == metric.Aggregation.MEAN:
+        total /= n
+    return total
+
+
+def sum_function(metric):
+    """The aggregate that adds values up for the aggregation of the metric (means divide it afterwards)."""
+    if metric.aggregation == metric.Aggregation.PROBABILITY_UNION:
+        return ProbabilityUnion
+    return Sum
+
+
 class MetricValueQuerySet(QuerySet):
 
     def for_metric(self, metric):
@@ -51,23 +76,19 @@ class MetricValueQuerySet(QuerySet):
 
     def aggregate_by_time(self, metric, n_cells: int, times=None):
         """
-        Combines the cells of each time, with the spatial aggregation of the metric.
+        Combines the cells of each time, with the aggregation of the metric.
 
         If the metric has a fill value, the cells without a value (out of n_cells) take it, and `times` (the times
         with data of the metric) that have no rows here are included. Predictions are only aggregated for means
         without fill value, since confidence bands cannot be combined otherwise.
         """
-        aggregation = metric.spatial_aggregation
-        is_mean = aggregation == metric.SpatialAggregation.MEAN
+        aggregation = metric.aggregation
+        is_mean = aggregation == metric.Aggregation.MEAN
 
         if metric.fill_value is None and is_mean:
             return self.aggregate_mean_by_time()
 
-        function = {
-            metric.SpatialAggregation.MEAN: Sum,
-            metric.SpatialAggregation.SUM: Sum,
-            metric.SpatialAggregation.PROBABILITY_UNION: ProbabilityUnion,
-        }[aggregation]
+        function = sum_function(metric)
         rows = {
             row['time']: row
             for row in self.values('time').annotate(total=function('value'), n=Count('value')).order_by('time')
@@ -80,25 +101,28 @@ class MetricValueQuerySet(QuerySet):
         results = []
         for time in sorted([*rows, *fill_times]):
             row = rows.get(time, {'total': 0.0, 'n': 0})
-            value, n = row['total'], row['n']
-            if metric.fill_value is not None:
-                n_missing = max(n_cells - n, 0)
-                if aggregation == metric.SpatialAggregation.PROBABILITY_UNION:
-                    value = 1 - (1 - value) * (1 - metric.fill_value) ** n_missing
-                else:
-                    value += metric.fill_value * n_missing
-                    n += n_missing
-            if is_mean:
-                value /= n
             results.append({
                 'time': time,
-                'value': value,
+                'value': combine_values(metric, row['total'], row['n'], n_cells),
                 'predicted_value': None,
                 'lower_confidence_band': None,
                 'upper_confidence_band': None,
                 'anomaly_degree': None,
             })
         return results
+
+    def aggregate_by_cell(self, metric):
+        """
+        Combines the times of each cell, with the aggregation of the metric. It returns one row per cell
+        with a value (ordered by H3 index), with the sum (or probability union) of its values, "total", and their
+        number, "n": finish each row with combine_values(metric, total, n, n_times).
+        """
+        return (
+            self
+            .values('h3_index')
+            .annotate(total=sum_function(metric)('value'), n=Count('value'))
+            .order_by('h3_index')
+        )
 
     def aggregate_mean_by_time(self):
         return (

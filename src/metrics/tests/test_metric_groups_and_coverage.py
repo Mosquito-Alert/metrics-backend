@@ -18,7 +18,7 @@ METRICS_URL = reverse('metrics:metrics-list')
 GROUPS_URL = reverse('metrics:metric-groups-list')
 
 Coverage = models.Metric.SpatialCoverage
-Aggregation = models.Metric.SpatialAggregation
+Aggregation = models.Metric.Aggregation
 
 CENTER = h3.latlng_to_cell(40.4, -3.7, 6)
 CELLS = sorted(h3.grid_disk(CENTER, 1))
@@ -47,7 +47,7 @@ def aggregate(client, metric, **params):
         [lng - d, lat - d], [lng + d, lat - d], [lng + d, lat + d], [lng - d, lat + d], [lng - d, lat - d]]]}
     query = '&'.join(f'{k}={v}' for k, v in params.items())
     res = client.post(
-        reverse('metrics:metric-values-aggregate-by-geometry', args=[metric.id]) + (f'?{query}' if query else ''),
+        reverse('metrics:metric-values-aggregate-by-time', args=[metric.id]) + (f'?{query}' if query else ''),
         data=json.dumps({'geometry': geometry}), content_type='application/json')
     assert res.status_code == status.HTTP_200_OK, res.data
     assert set(CELLS) <= set(res.data['h3_indexes'])
@@ -100,13 +100,13 @@ class TestMetricFields:
         data = client.get(reverse('metrics:metrics-detail', args=[metric.id])).json()
         assert data['group'] is None
         assert data['spatial_coverage'] == 'full'
-        assert data['spatial_aggregation'] == 'mean'
+        assert data['aggregation'] == 'mean'
         assert data['fill_value'] is None
         assert data['is_rasterized'] is False
 
     @pytest.mark.parametrize('kwargs', [
         {'fill_value': 0},
-        {'fill_value': 2, 'spatial_coverage': Coverage.SPARSE, 'spatial_aggregation': Aggregation.PROBABILITY_UNION},
+        {'fill_value': 2, 'spatial_coverage': Coverage.SPARSE, 'aggregation': Aggregation.PROBABILITY_UNION},
     ])
     def test_invalid_fill_value(self, kwargs):
         with pytest.raises(IntegrityError), transaction.atomic():
@@ -158,7 +158,7 @@ class TestIngestion:
     @pytest.mark.parametrize('value', ['-0.1', '1.1'])
     def test_probability_union_value_range(self, tmp_path, value):
         metric = create_metric(
-            spatial_coverage=Coverage.SPARSE, spatial_aggregation=Aggregation.PROBABILITY_UNION)
+            spatial_coverage=Coverage.SPARSE, aggregation=Aggregation.PROBABILITY_UNION)
         with pytest.raises(ValidationError):
             ingest(metric, tmp_path, [f'{CELLS[0]},{value}'])
 
@@ -180,13 +180,13 @@ class TestAggregation:
         assert [x['value'] for x in values] == pytest.approx([0.35])
 
     def test_sum(self, client, tmp_path):
-        values = aggregate(client, self.load(tmp_path, spatial_aggregation=Aggregation.SUM))['values']
+        values = aggregate(client, self.load(tmp_path, aggregation=Aggregation.SUM))['values']
         assert [x['value'] for x in values] == pytest.approx([0.7])
         assert values[0]['prediction'] is None
 
     @pytest.mark.parametrize('first, expected', [(0.5, 0.6), (1, 1), (0, 0.2)])
     def test_probability_union(self, client, tmp_path, first, expected):
-        metric = self.load(tmp_path, first=first, spatial_aggregation=Aggregation.PROBABILITY_UNION)
+        metric = self.load(tmp_path, first=first, aggregation=Aggregation.PROBABILITY_UNION)
         assert aggregate(client, metric)['values'][0]['value'] == pytest.approx(expected)
 
     def test_mean_with_fill_value(self, client, tmp_path):
@@ -194,18 +194,18 @@ class TestAggregation:
         assert data['values'][0]['value'] == pytest.approx(0.7 / len(data['h3_indexes']))
 
     def test_sum_with_fill_value(self, client, tmp_path):
-        data = aggregate(client, self.load(tmp_path, fill_value=1, spatial_aggregation=Aggregation.SUM))
+        data = aggregate(client, self.load(tmp_path, fill_value=1, aggregation=Aggregation.SUM))
         assert data['values'][0]['value'] == pytest.approx(0.7 + len(data['h3_indexes']) - 2)
 
     def test_probability_union_with_fill_value(self, client, tmp_path):
         data = aggregate(client, self.load(
-            tmp_path, fill_value=0.01, spatial_aggregation=Aggregation.PROBABILITY_UNION))
+            tmp_path, fill_value=0.01, aggregation=Aggregation.PROBABILITY_UNION))
         expected = 1 - 0.5 * 0.8 * 0.99 ** (len(data['h3_indexes']) - 2)
         assert data['values'][0]['value'] == pytest.approx(expected)
 
     @pytest.mark.parametrize('fill_value, expected', [(0, [0.7, 0]), (None, [0.7])])
     def test_times_without_rows_in_the_polygon(self, client, tmp_path, fill_value, expected):
-        metric = self.load(tmp_path, fill_value=fill_value, spatial_aggregation=Aggregation.SUM)
+        metric = self.load(tmp_path, fill_value=fill_value, aggregation=Aggregation.SUM)
         # Time 2 only has data far from the polygon, and time 3 has no data at all
         ingest(metric, tmp_path, [f'{utils.h3_index1},9'], time=utils.time2)
         models.MetricTimeDimension.objects.create(
@@ -216,10 +216,78 @@ class TestAggregation:
         assert times == sorted(times)
 
     def test_filled_times_respect_time_filter(self, client, tmp_path):
-        metric = self.load(tmp_path, fill_value=0, spatial_aggregation=Aggregation.SUM)
+        metric = self.load(tmp_path, fill_value=0, aggregation=Aggregation.SUM)
         ingest(metric, tmp_path, [f'{utils.h3_index1},9'], time=utils.time2)
         before = (utils.time1 + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
         assert [x['value'] for x in aggregate(client, metric, time_before=before)['values']] == pytest.approx([0.7])
+
+
+@pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
+class TestAggregationByCell:
+    def load(self, tmp_path, **kwargs):
+        """Cell 0 has values at times 1 and 2, cell 1 only at time 1; time 3 only has a value in cell 2."""
+        metric = create_metric(spatial_coverage=Coverage.SPARSE, **kwargs)
+        ingest(metric, tmp_path, [f'{CELLS[0]},0.5', f'{CELLS[1]},0.2'], time=utils.time1)
+        ingest(metric, tmp_path, [f'{CELLS[0]},0.1'], time=utils.time2)
+        ingest(metric, tmp_path, [f'{CELLS[2]},0.4'], time=utils.time3)
+        return metric
+
+    def get(self, client, metric, **params):
+        res = client.get(reverse('metrics:metric-values-aggregate-by-cell', args=[metric.id]),
+                         {'page_size': -1, **params})
+        assert res.status_code == status.HTTP_200_OK, res.data
+        return {CELLS.index(x['h3_index']): x['value'] for x in res.data['results']}
+
+    @pytest.mark.parametrize('aggregation, fill_value, expected', [
+        (Aggregation.MEAN, None, {0: 0.3, 1: 0.2, 2: 0.4}),
+        (Aggregation.SUM, None, {0: 0.6, 1: 0.2, 2: 0.4}),
+        (Aggregation.PROBABILITY_UNION, None, {0: 1 - 0.5 * 0.9, 1: 0.2, 2: 0.4}),
+        # With a fill value, every cell combines the 3 times
+        (Aggregation.MEAN, 0, {0: 0.6 / 3, 1: 0.2 / 3, 2: 0.4 / 3}),
+        (Aggregation.SUM, 1, {0: 0.6 + 1, 1: 0.2 + 2, 2: 0.4 + 2}),
+        (Aggregation.PROBABILITY_UNION, 0.1, {0: 1 - 0.5 * 0.9 * 0.9, 1: 1 - 0.8 * 0.9 ** 2, 2: 1 - 0.6 * 0.9 ** 2}),
+    ])
+    def test_aggregations(self, client, tmp_path, aggregation, fill_value, expected):
+        metric = self.load(tmp_path, aggregation=aggregation, fill_value=fill_value)
+        result = self.get(client, metric)
+        assert result.keys() == expected.keys()
+        assert result == pytest.approx(expected)
+
+    def test_time_range(self, client, tmp_path):
+        metric = self.load(tmp_path, aggregation=Aggregation.MEAN, fill_value=0)
+        after = utils.time2.strftime('%Y-%m-%dT%H:%M:%SZ')
+        before = (utils.time3 - timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        # Only time 2: cell 1 has no value in the range, and only one time is filled
+        assert self.get(client, metric, time_after=after, time_before=before) == pytest.approx({0: 0.1})
+
+    def test_times_without_cells_are_not_filled(self, client, tmp_path):
+        metric = self.load(tmp_path, aggregation=Aggregation.MEAN, fill_value=0)
+        # A failed or ongoing upload (no cells yet) doesn't count as a time with data
+        models.MetricTimeDimension.objects.create(
+            metric=metric, time=utils.time3 + timedelta(days=1), type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+        assert self.get(client, metric)[1] == pytest.approx(0.2 / 3)
+
+    def test_only_the_active_version(self, client, tmp_path):
+        metric = self.load(tmp_path, aggregation=Aggregation.SUM)
+        models.MetricValue.objects.get_queryset().bulk_create([models.MetricValue(
+            metric_id=metric.id, h3_index=CELLS[3], time=utils.time1, value=9, version=metric.active_version + 1)])
+        assert set(self.get(client, metric)) == {0, 1, 2}
+
+    def test_paginated_and_ordered_by_cell(self, client, tmp_path):
+        metric = self.load(tmp_path, aggregation=Aggregation.SUM)
+        res = client.get(reverse('metrics:metric-values-aggregate-by-cell', args=[metric.id]), {'page_size': 2})
+        assert res.status_code == status.HTTP_200_OK
+        assert res.data['count'] == 3 and res.data['next'] is not None
+        assert [x['h3_index'] for x in res.data['results']] == CELLS[:2]
+
+    def test_invalid_time(self, client, tmp_path):
+        metric = self.load(tmp_path)
+        res = client.get(reverse('metrics:metric-values-aggregate-by-cell', args=[metric.id]), {'time_after': 'x'})
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_metric_not_found(self, client):
+        res = client.get(reverse('metrics:metric-values-aggregate-by-cell', args=[999]))
+        assert res.status_code == status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.django_db

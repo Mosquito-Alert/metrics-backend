@@ -16,8 +16,10 @@ from rest_framework.viewsets import GenericViewSet
 from rest_framework_nested.viewsets import NestedViewSetMixin
 
 from src.metrics import filters, serializers
-from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension, MetricVersion,
-                                MetricTimeDimension, MetricValue)
+from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension,
+                                MetricTimeDimension, MetricValue,
+                                MetricVersion)
+from src.metrics.querysets import combine_values
 from src.metrics.tasks import snapshot_loading_message
 from src.utils.geo import geojson_to_h3_shape
 
@@ -193,40 +195,49 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             )
 
         @extend_schema(
-            operation_id="metrics_values_aggregate_by_geometry",
+            operation_id="metrics_values_aggregate_by_time",
             request=serializers.GeoJSONModelSerializer,
             parameters=[
                 OpenApiParameter(
                     name='time_after',
                     type=str,
                     location=OpenApiParameter.QUERY,
-                    description='Start datetime (ISO8601)'
+                    description='Start datetime (ISO8601), included'
                 ),
                 OpenApiParameter(
                     name='time_before',
                     type=str,
                     location=OpenApiParameter.QUERY,
-                    description='End datetime (ISO8601)'
+                    description='End datetime (ISO8601), included'
                 ),
             ],
             responses={
                 200: OpenApiResponse(
-                    description="Aggregated metric values by geometry",
-                    response=serializers.MetricValueAggregateResponseSerializer,
+                    description="The time series of the region",
+                    response=serializers.MetricValueTimeSeriesSerializer,
                 )}
         )
         @action(
             methods=['POST'],
             detail=False,
-            url_path='aggregate_by_geometry',
-            url_name='aggregate-by-geometry',
-            filterset_class=filters.MetricValueFilterByPolygon
+            url_path='aggregate_by_time',
+            url_name='aggregate-by-time',
+            filterset_class=filters.MetricValueTimeRangeFilter
         )
-        def aggregate_by_geometry(self, request, *args, **kwargs):
+        def aggregate_by_time(self, request, *args, **kwargs):
             """
-            Action that filters metric values by a given geometry (Polygon or MultiPolygon)
-            and aggregate its values by time, with the spatial aggregation of the metric (mean, sum, etc.).
-            The geometry should be provided in the request body as GeoJSON format.
+            **Time series of a region**: one value per time, combining the cells inside a geometry with the
+            aggregation of the metric: the mean of their values, their sum, or the probability that at least one of
+            them happened (probability union).\n
+
+            Typical use: A chart showing the daily sampling effort for a city over a month.
+
+            The geometry (Polygon or MultiPolygon) goes in the request body, as GeoJSON. The response lists the cells
+            of the region ("h3_indexes") and the values, ordered by time ("time_after", "time_before"; the whole history
+            by default). If the metric has a fill value, the cells of the region without a value at a time take it,
+            and times with data elsewhere but none in the region are included.\n
+
+            For the opposite (one value per cell over a time range, e.g. for a map), see aggregate_by_cell.\n
             """
             # TODO: Check permissions, maybe we don't want to allow any user to filter by geometry
             # Validate that metric exists
@@ -251,7 +262,7 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             # If req_serialzer.validate_date['time_TO'] then qs = qs.filter(time__lte)
             # TODO: Remove the following lines filterset
             # Apply filters
-            filterset = filters.MetricValueFilterByPolygon(
+            filterset = filters.MetricValueTimeRangeFilter(
                 request.query_params,
                 queryset=qs
             )
@@ -263,7 +274,7 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             if metric.fill_value is not None:
                 # Times without cells are failed or ongoing uploads: their values are unknown, so they aren't filled
                 times_qs = MetricTimeDimension.objects.filter(metric=metric, total_cells__gt=0)
-                times_filterset = filters.MetricValueFilterByPolygon(request.query_params, queryset=times_qs)
+                times_filterset = filters.MetricValueTimeRangeFilter(request.query_params, queryset=times_qs)
                 if times_filterset.is_valid():
                     times_qs = times_filterset.qs
                 times = times_qs.values_list('time', flat=True)
@@ -276,9 +287,62 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             }
 
             # Serialize values
-            response = serializers.MetricValueAggregateResponseSerializer(response_data).data
+            response = serializers.MetricValueTimeSeriesSerializer(response_data).data
 
             return Response(response, status=status.HTTP_200_OK)
+
+        @extend_schema(
+            operation_id='metrics_values_aggregate_by_cell',
+            responses={200: serializers.MetricValueCellAggregateSerializer(many=True)},
+        )
+        @action(
+            methods=['GET'],
+            detail=False,
+            url_path='aggregate_by_cell',
+            url_name='aggregate-by-cell',
+            filterset_class=filters.MetricValueTimeRangeFilter,
+            serializer_class=serializers.MetricValueCellAggregateSerializer,
+        )
+        def aggregate_by_cell(self, request, *args, **kwargs):
+            """
+            **Map of a period**: one value per cell, combining the times of a range ("time_after", "time_before"; the
+            whole history by default) with the aggregation of the metric: the mean of its values, their sum, or the
+            probability that at least one of them happened (probability union).\n
+
+            Typical use: A map showing the total sampling effort for each cell over a year.
+
+            Only cells with at least one value in the range are listed, ordered by H3 index. If the metric has a fill
+            value, the times of the range without a value in a cell take it (a cell without any value has the fill
+            value for the whole range); otherwise, only the times with a value are combined. Use "page_size=-1" to
+            get all the cells at once.\n
+
+
+            For the opposite (one value per time for a region, e.g. for a chart), see aggregate_by_time.\n
+            """
+            metric = self.get_metric()
+            queryset = self.filter_queryset(self.get_queryset()).aggregate_by_cell(metric)
+
+            n_times = 0
+            if metric.fill_value is not None:
+                # The times with data in the range. Times without cells are failed or ongoing uploads: their values
+                # are unknown, so they aren't filled
+                times = filters.MetricValueTimeRangeFilter(
+                    request.query_params,
+                    queryset=MetricTimeDimension.objects.filter(metric=metric, total_cells__gt=0)
+                )
+                n_times = times.qs.count() if times.is_valid() else 0
+
+            def finish(rows):
+                return self.get_serializer([
+                    {'h3_index': row['h3_index'],
+                     'value': combine_values(metric, row['total'], row['n'], n_times)}
+                    for row in rows
+                ], many=True).data
+
+            page = self.paginate_queryset(queryset)
+            if page is not None:
+                return self.get_paginated_response(finish(page))
+            return Response(finish(queryset))
 
     class MetricSpatialDimensionViewSet(NestedMetricAttributeMixin, RetrieveModelMixin, GenericViewSet):
         """

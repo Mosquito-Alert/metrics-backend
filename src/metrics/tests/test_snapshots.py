@@ -152,7 +152,7 @@ class TestRejectedSnapshot:
         (rows((DAY1, 0, 1)) + [f'{(datetime.now(timezone.utc) + timedelta(days=2)).date()},{CELLS[0]},2'], {}),
         (rows((DAY1, 0, 1)) + [f'{DAY2},{CELLS[0]},'], {}),
         ([], {}),
-        (rows((DAY1, 0, 1.5)), {'spatial_aggregation': Aggregation.PROBABILITY_UNION}),
+        (rows((DAY1, 0, 1.5)), {'aggregation': Aggregation.PROBABILITY_UNION}),
     ])
     def test_invalid_file_keeps_active_version(self, tmp_path, lines, kwargs):
         metric = create_metric(spatial_coverage=Coverage.SPARSE, **kwargs)
@@ -213,7 +213,7 @@ class TestOnlyActiveVersionIsServed:
 
     @pytest.fixture
     def metric(self, tmp_path):
-        metric = create_metric(spatial_coverage=Coverage.SPARSE, spatial_aggregation=Aggregation.SUM)
+        metric = create_metric(spatial_coverage=Coverage.SPARSE, aggregation=Aggregation.SUM)
         load(metric, tmp_path, rows((DAY1, 0, 1), (DAY1, 1, 2)))
         models.MetricValue.objects.get_queryset().bulk_create([
             models.MetricValue(metric_id=metric.id, h3_index=CELLS[i], time=utc(DAY1), value=100, version=2)

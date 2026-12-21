@@ -34,7 +34,7 @@ class MetricAdmin(admin.ModelAdmin):
             'fields': ['group', 'name', 'code', 'description', 'unit', 'time_dimension_step', 'is_predictable', 'h3_resolution']
         }),
         (_('Spatial behaviour'), {
-            'fields': ['spatial_coverage', 'fill_value', 'spatial_aggregation', 'is_rasterized', 'active_version']
+            'fields': ['spatial_coverage', 'fill_value', 'aggregation', 'is_rasterized', 'active_version']
         }),
         (_('Dates'), {
             'fields': ['created_at', 'updated_at']

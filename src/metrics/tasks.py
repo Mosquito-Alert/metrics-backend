@@ -227,7 +227,7 @@ def read_snapshot_file(file_path: str, metric: models.Metric) -> pd.DataFrame:
             "duplicated_time_h3_index": df.loc[duplicated, ["time", "h3_index"]].astype(str).head(100).values.tolist()
         })
 
-    if metric.spatial_aggregation == models.Metric.SpatialAggregation.PROBABILITY_UNION:
+    if metric.aggregation == models.Metric.Aggregation.PROBABILITY_UNION:
         if not df["value"].between(0, 1).all():
             raise ValidationError("The values must be between 0 and 1 for probability union metrics.")
 

@@ -92,9 +92,9 @@ class MetricValueFilter(filters.FilterSet):
         fields = ['h3_index', 'time']
 
 
-class MetricValueFilterByPolygon(filters.FilterSet):
+class MetricValueTimeRangeFilter(filters.FilterSet):
     """
-    Filter for MetricValue model by polygon.
+    Filter of MetricValue by time range (time_after, time_before), for the aggregations.
     """
     time = filters.IsoDateTimeFromToRangeFilter(
         field_name='time',

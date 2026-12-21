@@ -89,3 +89,70 @@ class TestDeleteMetricValues:
         assert 'Deleted the values of the metric 999 (1 partitions)' in out.getvalue()
         assert stored(999) == 0
         assert stored(first.id) == 3 and stored(second.id) == 2
+
+
+def deleted_keys(s3):
+    return sorted(
+        item['Key'] for call in s3.delete_objects.call_args_list for item in call.kwargs['Delete']['Objects'])
+
+
+@pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
+class TestDeleteRasters:
+    @pytest.fixture
+    def metric(self):
+        group = models.MetricGroup.objects.create(name='Sampling effort', code='sampling_effort')
+        return create_metric(group=group, spatial_coverage=Coverage.SPARSE, is_rasterized=True)
+
+    def test_a_snapshot_deletes_the_rasters_of_the_times_it_removes(self, s3_deletes, tmp_path, metric):
+        from .test_snapshots import DAY1, DAY2, DAY3, load, rows
+        load(metric, tmp_path, rows((DAY1, 0, 1), (DAY2, 0, 2), (DAY3, 0, 3)))
+        assert deleted_keys(s3_deletes) == []
+
+        load(metric, tmp_path, rows((DAY1, 0, 1), (DAY3, 0, 3)), allow_data_loss=True)
+
+        assert deleted_keys(s3_deletes) == ['sampling_effort/effort/rasters/2025-01-02T00:00.tiff']
+
+    def test_deleting_a_time_deletes_its_raster(self, s3_deletes, metric):
+        time_dimension = models.MetricTimeDimension.objects.create(
+            metric=metric, time=utc('2025-01-01'), type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+        time_dimension.delete()
+        assert deleted_keys(s3_deletes) == ['sampling_effort/effort/rasters/2025-01-01T00:00.tiff']
+
+    def test_deleting_a_metric_deletes_its_rasters_folder(self, s3_deletes, metric):
+        for day in ('2025-01-01', '2025-01-02'):
+            models.MetricTimeDimension.objects.create(
+                metric=metric, time=utc(day), type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+        s3_deletes.get_paginator.return_value.paginate.return_value = [
+            {'Contents': [{'Key': 'sampling_effort/effort/rasters/2025-01-01T00:00.tiff'},
+                          {'Key': 'sampling_effort/effort/rasters/2025-01-02T00:00.tiff'}]}]
+
+        metric.delete()
+
+        paginate = s3_deletes.get_paginator.return_value.paginate
+        assert paginate.call_args.kwargs['Prefix'] == 'sampling_effort/effort/rasters/'
+        # One listing and one batch delete, not one request per time
+        assert s3_deletes.delete_objects.call_count == 1
+        assert deleted_keys(s3_deletes) == [
+            'sampling_effort/effort/rasters/2025-01-01T00:00.tiff',
+            'sampling_effort/effort/rasters/2025-01-02T00:00.tiff']
+
+    def test_rolled_back_deletion_keeps_the_rasters(self, s3_deletes, metric):
+        with pytest.raises(RuntimeError), transaction.atomic():
+            metric.delete()
+            raise RuntimeError
+        s3_deletes.delete_objects.assert_not_called()
+
+    def test_an_s3_failure_does_not_block_the_deletion(self, s3_deletes, metric):
+        time_dimension = models.MetricTimeDimension.objects.create(
+            metric=metric, time=utc('2025-01-01'), type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+        s3_deletes.delete_objects.side_effect = RuntimeError('S3 down')
+        time_dimension.delete()
+        assert not models.MetricTimeDimension.objects.filter(pk=time_dimension.pk).exists()
+
+
+def test_delete_files_in_batches(s3_deletes):
+    from src.metrics import storage
+    s3_deletes.delete_objects.return_value = {'Errors': [{'Key': 'k0', 'Message': 'denied'}]}
+    assert storage.delete_files([f'k{i}' for i in range(2500)]) == 2500 - 3
+    assert [len(call.kwargs['Delete']['Objects']) for call in s3_deletes.delete_objects.call_args_list] == [
+        1000, 1000, 500]

@@ -146,3 +146,17 @@ def metric_values(metric_time_dimensions, metric_spatial_dimensions):
         value=0.489,
     )
     return metric_value1, metric_value2, metric_value3, metric_value4, metric_value5
+
+
+@pytest.fixture(autouse=True)
+def s3_deletes():
+    """
+    The S3 client of the file deletions (src/metrics/storage.py), mocked in every test: deleting metrics or times
+    deletes their rasters, and the tests don't use a real bucket.
+    """
+    from unittest.mock import MagicMock, patch
+    client = MagicMock()
+    client.delete_objects.return_value = {}
+    client.get_paginator.return_value.paginate.return_value = []
+    with patch('src.metrics.storage.s3_client', client):
+        yield client

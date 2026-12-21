@@ -266,6 +266,14 @@ class Metric(models.Model):
             return self.code
         return f"{self.group.code}/{self.code}"
 
+    @property
+    def rasters_prefix(self) -> str:
+        """
+        The folder of the metric rasters in the S3 bucket. No other metric's files are under it: a group's folder
+        has its metrics' codes inside, and no code can be "rasters".
+        """
+        return f"{self.storage_path}/rasters/"
+
     def has_data(self) -> bool:
         return self.pk is not None and self.time_dimensions.exists()
 
@@ -756,6 +764,11 @@ class MetricTimeDimension(LifecycleModelMixin, models.Model):
         help_text=_('The percentage of cells completed with a prediction.'),
         validators=[MinValueValidator(0), MaxValueValidator(1)]
     )
+
+    @property
+    def raster_key(self) -> str:
+        """The key of the raster of this time in the S3 bucket (it only exists if the metric is rasterized)."""
+        return f"{self.metric.rasters_prefix}{self.time.strftime('%Y-%m-%dT%H:%M')}.tiff"
 
     def increase_total_cells_predicted(self, inc_value=1):
         """

@@ -522,9 +522,6 @@ def rasterize_cells_for_time_dimension(time_dimension_id: int):
         "tiled": True,
         "nodata": nodata_value
     }
-    # Time format to YYYY-MM-DDTHH:MM
-    time = time_dimension.time.strftime("%Y-%m-%dT%H:%M")
-
     # Save to GeoTIFF and upload to S3
     temp_dir = os.environ.get('SHARED_TEMP_DIR', "/tmp")
     temp_tiff_path = f"{temp_dir}/{time_dimension.id}_raster.tiff"
@@ -532,8 +529,7 @@ def rasterize_cells_for_time_dimension(time_dimension_id: int):
     with rasterio.open(temp_tiff_path, "w", **cog_profile) as dst:
         dst.write(dst_array, 1)
 
-    key = f"{metric.storage_path}/rasters/{time}.tiff"
-    s3_client.upload_file(temp_tiff_path, settings.S3_BUCKET_NAME, key)
+    s3_client.upload_file(temp_tiff_path, settings.S3_BUCKET_NAME, time_dimension.raster_key)
     clean_file(temp_tiff_path)
 
     print(f"Rasterization complete for time dimension {time_dimension.id}.")

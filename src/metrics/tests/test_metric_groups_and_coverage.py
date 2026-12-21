@@ -64,6 +64,7 @@ class TestMetricGroup:
         metric = create_metric(group=group)
         expected = {
             'id': group.id, 'name': 'RM0', 'code': 'rm0', 'description': 'By species',
+            'source_url': '', 'doi': '', 'doi_url': '', 'license': '', 'license_url': '', 'citation': '',
             'metrics': [{'id': metric.id, 'name': 'Effort', 'code': 'effort', 'key': 'rm0.effort', 'group': group.id}],
         }
         assert client.get(GROUPS_URL).json()['results'] == [expected]
@@ -71,6 +72,28 @@ class TestMetricGroup:
 
     def test_not_found(self, client):
         assert client.get(reverse('metrics:metric-groups-detail', args=[999])).status_code == 404
+
+    def test_dataset_metadata(self, client):
+        group = models.MetricGroup.objects.create(
+            name='Sampling effort', code='sampling_effort',
+            source_url='https://zenodo.org/records/1234567', doi='10.5281/zenodo.1234567',
+            license='CC-BY-4.0', license_url='https://creativecommons.org/licenses/by/4.0/',
+            citation='Mosquito Alert (2026). Sampling effort.')
+        group.full_clean()
+        data = client.get(reverse('metrics:metric-groups-detail', args=[group.id])).json()
+        assert {k: data[k] for k in ('source_url', 'doi', 'doi_url', 'license', 'license_url', 'citation')} == {
+            'source_url': 'https://zenodo.org/records/1234567', 'doi': '10.5281/zenodo.1234567',
+            'doi_url': 'https://doi.org/10.5281/zenodo.1234567', 'license': 'CC-BY-4.0',
+            'license_url': 'https://creativecommons.org/licenses/by/4.0/',
+            'citation': 'Mosquito Alert (2026). Sampling effort.'}
+
+    @pytest.mark.parametrize('field, value', [
+        ('doi', 'https://doi.org/10.5281/zenodo.1234567'), ('doi', 'zenodo.1234567'), ('source_url', 'not a url')])
+    def test_invalid_dataset_metadata(self, field, value):
+        group = models.MetricGroup(name='X', code='x', **{field: value})
+        with pytest.raises(DjangoValidationError) as error:
+            group.full_clean()
+        assert field in error.value.message_dict
 
     def test_list_number_of_queries(self, client, group, django_assert_num_queries):
         create_metric(group=group)

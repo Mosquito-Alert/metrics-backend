@@ -7,6 +7,7 @@ from clickhouse_backend import models as clickhouse_models
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import RegexValidator
 from django.db import IntegrityError, models
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
@@ -59,6 +60,39 @@ class MetricGroup(models.Model):
         verbose_name=_('Description'),
         help_text=_('The description of the metric group.')
     )
+    # Optional metadata of the dataset the metrics come from, so users can find, credit and reuse it. The release of
+    # the data served is the label of each metric's active version (MetricVersion.label).
+    source_url = models.URLField(
+        max_length=500,
+        null=False, blank=True, default='',
+        verbose_name=_('Source URL'),
+        help_text=_('Where the dataset is published or described. Example: its page in a repository.')
+    )
+    doi = models.CharField(
+        max_length=255,
+        null=False, blank=True, default='',
+        validators=[RegexValidator(
+            r'^10\.\d{4,9}/\S+$', message=_('Enter a DOI without its URL, like 10.5281/zenodo.1234567.'))],
+        verbose_name=_('DOI'),
+        help_text=_('The DOI of the dataset, without its URL. Example: 10.5281/zenodo.1234567.')
+    )
+    license = models.CharField(
+        max_length=100,
+        null=False, blank=True, default='',
+        verbose_name=_('License'),
+        help_text=_('The license of the dataset, preferably its SPDX identifier. Example: CC-BY-4.0.')
+    )
+    license_url = models.URLField(
+        max_length=500,
+        null=False, blank=True, default='',
+        verbose_name=_('License URL'),
+        help_text=_('The text of the license. Example: https://creativecommons.org/licenses/by/4.0/.')
+    )
+    citation = models.TextField(
+        null=False, blank=True, default='',
+        verbose_name=_('Citation'),
+        help_text=_('How to cite the dataset.')
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -74,6 +108,11 @@ class MetricGroup(models.Model):
 
     def natural_key(self):
         return (self.code,)
+
+    @property
+    def doi_url(self) -> str:
+        """The URL that resolves the DOI, or an empty string without DOI."""
+        return f'https://doi.org/{self.doi}' if self.doi else ''
 
 
 class Metric(models.Model):

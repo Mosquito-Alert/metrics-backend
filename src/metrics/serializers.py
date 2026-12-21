@@ -36,10 +36,12 @@ class MetricGroupSerializer(ModelSerializer):
     Serializer for MetricGroup, with its metrics.
     """
     metrics = MetricListSerializer(many=True, read_only=True)
+    doi_url = serializers.CharField(read_only=True, help_text='The URL that resolves the DOI; empty without DOI.')
 
     class Meta:
         model = models.MetricGroup
-        fields = ['id', 'name', 'code', 'description', 'metrics']
+        fields = ['id', 'name', 'code', 'description', 'source_url', 'doi', 'doi_url', 'license', 'license_url',
+                  'citation', 'metrics']
 
 
 class MetricSerializer(ModelSerializer):

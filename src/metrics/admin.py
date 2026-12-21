@@ -15,6 +15,10 @@ class MetricGroupAdmin(admin.ModelAdmin):
         (_('General'), {
             'fields': ['name', 'code', 'description']
         }),
+        (_('Dataset'), {
+            'description': _('Optional metadata of the dataset the metrics come from.'),
+            'fields': ['source_url', 'doi', 'license', 'license_url', 'citation']
+        }),
         (_('Dates'), {
             'fields': ['created_at', 'updated_at']
         }),

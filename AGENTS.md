@@ -66,7 +66,7 @@ Pushing a `v*` tag builds and publishes the production image to ghcr.io. That wo
 
 ### Metric configuration
 
-- **`MetricGroup`** groups related metrics (e.g. `rm0`, `sampling_effort`). A metric's `code` is unique within its group; its key is `<group code>.<code>` (or just `<code>` without a group): `metric.key`, `Metric.objects.get_by_key()`, `GET /metrics/?key=...`.
+- **`MetricGroup`** groups related metrics (e.g. `rm0`, `sampling_effort`), and holds the optional metadata of their dataset: `source_url`, `doi` (bare, e.g. `10.5281/zenodo.1234567`), `license`, `license_url` and `citation`. The release served is each metric's active version `label`. A metric's `code` is unique within its group; its key is `<group code>.<code>` (or just `<code>` without a group): `metric.key`, `Metric.objects.get_by_key()`, `GET /metrics/?key=...`.
 - **`spatial_coverage`**: *full* (values for every spatial dimension) or *sparse* (only cells with data; `fill_value`, if set, stands in for absent cells in aggregations).
 - **`aggregation`**: *mean*, *sum* or *probability union*. It combines the cells of a region into a time series (`POST .../values/aggregate_by_time/`, with a GeoJSON geometry) and the times of a range into one value per cell, for a map (`GET .../values/aggregate_by_cell/`). Both endpoints share `combine_values` in `querysets.py`.
 - **`is_rasterized`** (default false): whether uploads produce rasters.

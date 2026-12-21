@@ -1,12 +1,14 @@
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, TypedDict
 
 import h3
 from clickhouse_backend import models as clickhouse_models
+from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, models
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from django_lifecycle import BEFORE_UPDATE, LifecycleModelMixin, hook
 from django_lifecycle.conditions import WhenFieldHasChanged
@@ -266,6 +268,15 @@ class Metric(models.Model):
     def has_data(self) -> bool:
         return self.pk is not None and self.time_dimensions.exists()
 
+    def get_loading_version(self) -> Optional['MetricVersion']:
+        """
+        The newest version of the metric whose snapshot is still loading, or None. Stale versions (see
+        MetricVersion.stale_before) don't count: their load died, and they will never be activated.
+        """
+        return self.versions.filter(
+            status=MetricVersion.Status.LOADING, created_at__gte=MetricVersion.stale_before()
+        ).order_by('-number').first()
+
     def _check_locked_fields(self):
         if self._state.adding or self.pk is None:
             return
@@ -349,6 +360,16 @@ class MetricVersion(models.Model):
         verbose_name=_('Activated At'),
         help_text=_('When the version started being served.')
     )
+
+    @staticmethod
+    def stale_before(max_age: Optional[timedelta] = None) -> datetime:
+        """
+        A version still loading that was created before this time is stale: its load died without finishing.
+        max_age defaults to METRICS_SNAPSHOT_STALE_HOURS.
+        """
+        if max_age is None:
+            max_age = timedelta(hours=settings.METRICS_SNAPSHOT_STALE_HOURS)
+        return timezone.now() - max_age
 
     class Meta:
         constraints = [

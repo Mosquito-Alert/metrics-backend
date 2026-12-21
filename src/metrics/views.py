@@ -7,6 +7,7 @@ from rest_framework import serializers as drf_serializers
 from rest_framework import status
 from rest_framework.authentication import TokenAuthentication
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException
 from rest_framework.generics import get_object_or_404
 from rest_framework.mixins import ListModelMixin, RetrieveModelMixin
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -17,7 +18,14 @@ from rest_framework_nested.viewsets import NestedViewSetMixin
 from src.metrics import filters, serializers
 from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension, MetricVersion,
                                 MetricTimeDimension, MetricValue)
+from src.metrics.tasks import snapshot_loading_message
 from src.utils.geo import geojson_to_h3_shape
+
+
+class Conflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = 'The request conflicts with the current state of the resource.'
+    default_code = 'conflict'
 
 
 class MetricGroupViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
@@ -138,7 +146,8 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
                             'task_id': drf_serializers.CharField(),
                         }
                     ),
-                )
+                ),
+                409: OpenApiResponse(description='A snapshot of the metric is loading'),
             }
         )
         @action(
@@ -164,7 +173,14 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             The content of the CSV file should be in the format: **h3_index, value**,
             where "h3_index" (hexadecimal string) is the H3 index of the cell and "value" (float) is the estimated value
             for that cell.\n
+
+            While a snapshot of the metric is loading, the upload is rejected (409), since the snapshot will replace
+            all the values of the metric. Upload it again once the snapshot has finished.\n
             """
+            loading_version = self.get_metric().get_loading_version()
+            if loading_version is not None:
+                raise Conflict(snapshot_loading_message(loading_version))
+
             id = kwargs.get('id')
             serializer = self.get_serializer(data=request.FILES, context={'id': id})
             serializer.is_valid(raise_exception=True)

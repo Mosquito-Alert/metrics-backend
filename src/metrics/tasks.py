@@ -85,6 +85,11 @@ def validate_full_cells(h3_set: set, metric: models.Metric):
         })
 
 
+def snapshot_loading_message(version: models.MetricVersion) -> str:
+    return (f"Version {version.number} of the metric is loading as a snapshot, which will replace all its values. "
+            f"Upload the file again once it has finished (see the versions of the metric).")
+
+
 @shared_task
 def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     """
@@ -93,6 +98,13 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     """
     metric = models.Metric.objects.select_related('group').get(id=metric_id)
     is_sparse = metric.spatial_coverage == models.Metric.SpatialCoverage.SPARSE
+
+    # The endpoint rejects uploads while a snapshot is loading, but one may have started since this task was queued.
+    # Its activation would replace these values, so fail loudly instead of losing them.
+    loading_version = metric.get_loading_version()
+    if loading_version is not None:
+        clean_file(file_path)
+        raise ValidationError(snapshot_loading_message(loading_version))
 
     # --- Read and validate the file ---
     try:
@@ -321,7 +333,7 @@ def fail_stale_metric_versions(metric_id: int = None, max_age: timedelta = None,
     if max_age is None:
         max_age = timedelta(hours=settings.METRICS_SNAPSHOT_STALE_HOURS)
     stale = models.MetricVersion.objects.filter(
-        status=models.MetricVersion.Status.LOADING, created_at__lt=datetime.now(timezone.utc) - max_age)
+        status=models.MetricVersion.Status.LOADING, created_at__lt=models.MetricVersion.stale_before(max_age))
     if metric_id is not None:
         stale = stale.filter(metric_id=metric_id)
     if exclude_version_id is not None:

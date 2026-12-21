@@ -446,3 +446,66 @@ class TestStaleVersions:
         out = StringIO()
         call_command('fail_stale_metric_versions', '--hours', '2', '--metric', str(sparse.id), stdout=out)
         assert 'Marked as failed: version 1' in out.getvalue() and status_of(stale) == Status.FAILED
+
+
+@pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
+class TestBatchUploadsWhileASnapshotIsLoading:
+    @pytest.fixture(autouse=True)
+    def stale_hours(self, settings):
+        settings.METRICS_SNAPSHOT_STALE_HOURS = 6
+
+    @pytest.fixture
+    def api(self, django_user_model):
+        client = APIClient()
+        client.force_authenticate(django_user_model.objects.create_user(username='uploader', password='x'))
+        return client
+
+    def post_batch(self, api, metric, tmp_path):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        with patch.object(tasks.create_metric_values, 'delay') as delay, \
+                patch.dict('os.environ', {'SHARED_TEMP_DIR': str(tmp_path)}):
+            delay.return_value.id = 'task-id'
+            res = api.post(
+                reverse('metrics:metric-values-batch', args=[metric.id]),
+                {'file': SimpleUploadedFile('reanalysis_2025-01-01.csv', f'h3_index,value\n{CELLS[0]},1\n'.encode(),
+                                           content_type='text/csv')},
+                format='multipart')
+        return res, delay
+
+    def test_rejected_while_a_snapshot_is_loading(self, api, tmp_path, sparse):
+        load(sparse, tmp_path, BASE)
+        loading_version(sparse, 2, hours_ago=1)
+
+        res, delay = self.post_batch(api, sparse, tmp_path)
+
+        assert res.status_code == status.HTTP_409_CONFLICT
+        assert 'Version 2' in res.json()['errors'][0]['detail']
+        delay.assert_not_called()
+        assert list(tmp_path.glob('*.csv')) == []  # the upload was not saved
+
+    @pytest.mark.parametrize('state', ['none', 'active', 'failed', 'stale', 'other_metric'])
+    def test_accepted_otherwise(self, api, tmp_path, sparse, state):
+        if state == 'active':
+            load(sparse, tmp_path, BASE)
+        elif state == 'failed':
+            version = loading_version(sparse, 1, hours_ago=1)
+            models.MetricVersion.objects.filter(pk=version.pk).update(status=Status.FAILED)
+        elif state == 'stale':
+            loading_version(sparse, 1, hours_ago=7)
+        elif state == 'other_metric':
+            loading_version(create_metric(name='Other', code='other', spatial_coverage=Coverage.SPARSE), 1, 1)
+
+        res, delay = self.post_batch(api, sparse, tmp_path)
+
+        assert res.status_code == status.HTTP_202_ACCEPTED, res.data
+        delay.assert_called_once()
+
+    def test_the_task_fails_if_a_snapshot_started_after_it_was_queued(self, tmp_path, sparse):
+        load(sparse, tmp_path, BASE)
+        loading_version(sparse, 2, hours_ago=1)
+
+        with pytest.raises(ValidationError, match='Version 2'):
+            ingest(sparse, tmp_path, [f'{CELLS[0]},99'], time=utc(DAY1))
+
+        assert not (tmp_path / 'values.csv').exists()
+        assert served(sparse) == {(DAY1, 0, 1), (DAY1, 1, 2), (DAY2, 0, 3), (DAY3, 2, 4)}

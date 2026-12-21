@@ -156,3 +156,10 @@ def test_delete_files_in_batches(s3_deletes):
     assert storage.delete_files([f'k{i}' for i in range(2500)]) == 2500 - 3
     assert [len(call.kwargs['Delete']['Objects']) for call in s3_deletes.delete_objects.call_args_list] == [
         1000, 1000, 500]
+
+
+def test_delete_folder_listing_error(s3_deletes):
+    from src.metrics import storage
+    s3_deletes.get_paginator.return_value.paginate.side_effect = RuntimeError('S3 down')
+    assert storage.delete_folder('x/rasters/') == 0
+    s3_deletes.delete_objects.assert_not_called()

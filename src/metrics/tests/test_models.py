@@ -103,7 +103,25 @@ class TestMetricValue:
         assert MetricValue._meta.verbose_name_plural == 'Metric Values'
         assert MetricValue._meta.ordering == ['metric_id', 'h3_index', '-time']
         assert len(MetricValue._meta.constraints) == 1
-        assert len(MetricValue._meta.indexes) == 3
+        # A bloom filter skip index on the cell (the primary key already covers metric and time)
+        assert [index.fields for index in MetricValue._meta.indexes] == [['h3_index']]
+
+    @pytest.mark.django_db(databases=['clickhouse'])
+    def test_metric_value_table_layout(self):
+        """
+        The ClickHouse table, as created by the migrations, has the keys of the model: changing them needs a table
+        rebuild (see migration 0003), which a mismatch would reveal.
+        """
+        from django.db import connections
+        with connections['clickhouse'].cursor() as cursor:
+            cursor.execute(
+                'SELECT engine, partition_key, sorting_key, primary_key FROM system.tables '
+                'WHERE database = currentDatabase() AND name = %s', [MetricValue._meta.db_table])
+            engine, partition_key, sorting_key, primary_key = cursor.fetchone()
+        assert engine == 'ReplacingMergeTree'
+        assert partition_key == "(metric_id, toYear(time, 'UTC'))"
+        assert sorting_key == 'metric_id, h3_index, time, version'
+        assert primary_key == 'metric_id, h3_index, time'
 
     def test_metric_value_cannot_create_without_existing_dimensions(self, metrics):
         """

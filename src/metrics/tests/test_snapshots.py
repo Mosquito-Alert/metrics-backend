@@ -168,6 +168,16 @@ class TestRejectedSnapshot:
         assert time_dimensions(metric) == {DAY1: 1, DAY2: 1}
         assert not list(tmp_path.glob('snapshot.csv*'))
 
+    def test_unreadable_file(self, tmp_path):
+        metric = create_metric(spatial_coverage=Coverage.SPARSE)
+        path = tmp_path / 'snapshot.csv.gz'
+        path.write_bytes(b'not gzip')
+        version = models.MetricVersion.objects.create(metric=metric, number=1)
+        with pytest.raises(ValidationError, match='Error reading CSV'):
+            tasks.create_metric_snapshot(file_path=str(path), version_id=version.id)
+        assert models.MetricVersion.objects.get(pk=version.pk).status == Status.FAILED
+        assert not path.exists()
+
     def test_full_metric_incomplete_time(self, tmp_path):
         metric = create_metric()
         for cell in CELLS[:2]:

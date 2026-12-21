@@ -238,6 +238,36 @@ class TestAggregation:
         times = [x['time'] for x in values]
         assert times == sorted(times)
 
+    def test_multipolygon_and_holes(self, client, tmp_path):
+        metric = self.load(tmp_path, aggregation=Aggregation.SUM)  # CELLS[0]: 0.5, CELLS[1]: 0.2
+
+        def ring(cell, d):
+            lat, lng = h3.cell_to_latlng(cell)
+            return [[lng - d, lat - d], [lng + d, lat - d], [lng + d, lat + d], [lng - d, lat + d], [lng - d, lat - d]]
+
+        def post(geometry):
+            res = client.post(reverse('metrics:metric-values-aggregate-by-time', args=[metric.id]),
+                              data=json.dumps({'geometry': geometry}), content_type='application/json')
+            assert res.status_code == status.HTTP_200_OK, res.data
+            return res.data
+
+        # Two small squares, one around each cell
+        multi = post({'type': 'MultiPolygon', 'coordinates': [[ring(CELLS[0], 0.01)], [ring(CELLS[1], 0.01)]]})
+        assert set(multi['h3_indexes']) == {CELLS[0], CELLS[1]}
+        assert multi['values'][0]['value'] == pytest.approx(0.7)
+
+        # A big square around CELLS[0] with a hole around it: only the cells around it remain
+        holed = post({'type': 'Polygon', 'coordinates': [ring(CELLS[0], 0.2), ring(CELLS[0], 0.01)]})
+        assert CELLS[0] not in holed['h3_indexes'] and CELLS[1] in holed['h3_indexes']
+        assert holed['values'][0]['value'] == pytest.approx(0.2)
+
+    def test_invalid_geometry(self, client, tmp_path):
+        metric = self.load(tmp_path)
+        res = client.post(reverse('metrics:metric-values-aggregate-by-time', args=[metric.id]),
+                          data=json.dumps({'geometry': {'type': 'Polygon', 'coordinates': 'x'}}),
+                          content_type='application/json')
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+
     def test_filled_times_respect_time_filter(self, client, tmp_path):
         metric = self.load(tmp_path, fill_value=0, aggregation=Aggregation.SUM)
         ingest(metric, tmp_path, [f'{utils.h3_index1},9'], time=utils.time2)

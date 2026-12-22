@@ -1,11 +1,12 @@
 name: Tests
 
 # Runs the test suite with the same Docker Compose services used locally (PostgreSQL and ClickHouse), on:
-# - every push to main (merged pull requests),
+# - every pull request to main, when it is opened and on every new commit. Make the "Run the tests" check required
+#   in the branch protection of main so that a pull request can't be merged until it passes,
 # - every published image: publish-api-image.yml calls this workflow before building it (tags "v*"),
 # - on demand, from the Actions tab.
 on:
-  push:
+  pull_request:
     branches:
       - main
   workflow_call:
@@ -13,6 +14,12 @@ on:
 
 permissions:
   contents: read
+
+# A new commit to a pull request cancels the run of the previous one. Other runs (e.g. before publishing an image)
+# are never cancelled.
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:

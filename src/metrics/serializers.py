@@ -8,6 +8,7 @@ from django.conf import settings
 from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.db import transaction
 from django.db.models import Max
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 from rest_framework.serializers import ModelSerializer, Serializer
@@ -16,6 +17,7 @@ from rest_framework_gis.fields import GeometryField
 from src.metrics.tasks import create_metric_snapshot, create_metric_values
 from src.utils.datetime import clean_time_field
 from src.utils.geo import TooManyCells, geometry_to_cells
+from src.utils.schema import AREA_GEOMETRY_SCHEMA
 
 from . import models
 
@@ -86,22 +88,16 @@ class MetricSerializer(ModelSerializer):
         read_only_fields = ['created_at', 'updated_at']
 
 
+@extend_schema_field(AREA_GEOMETRY_SCHEMA)
+class AreaGeometryField(GeometryField):
+    """
+    GeometryField published in the schema as a GeoJSON Polygon or MultiPolygon, which drf-spectacular can't infer.
+    """
+
+
 class GeoJSONModelSerializer(serializers.Serializer):
     """Serializer for validating GeoJSON geometries."""
-    GEOJSON_SCHEMA = {
-        "type": "object",
-        "properties": {
-            "type": {
-                "type": "string",
-                "example": "Point"
-            },
-            "coordinates": {
-                "type": "array",
-                "example": [40.4168, -3.7038]
-            }
-        }
-    }
-    geometry = GeometryField()
+    geometry = AreaGeometryField(help_text='The region, as a GeoJSON Polygon or MultiPolygon (WGS 84).')
 
     def validate_geometry(self, value):
         # Only areas have cells: other types (e.g. a Point) give a validation error

@@ -268,11 +268,44 @@ class TestAggregation:
                           content_type='application/json')
         assert res.status_code == status.HTTP_400_BAD_REQUEST
 
+    @pytest.mark.parametrize('geometry', [
+        {'type': 'Point', 'coordinates': [-3.7, 40.4]},
+        {'type': 'MultiPoint', 'coordinates': [[-3.7, 40.4], [-3.6, 40.5]]},
+        {'type': 'LineString', 'coordinates': [[-3.7, 40.4], [-3.6, 40.5]]},
+        {'type': 'GeometryCollection', 'geometries': [{'type': 'Point', 'coordinates': [-3.7, 40.4]}]},
+    ])
+    def test_geometry_without_area(self, client, tmp_path, geometry):
+        # Only Polygon and MultiPolygon have cells: the others used to give a 500
+        metric = self.load(tmp_path)
+        res = client.post(reverse('metrics:metric-values-aggregate-by-time', args=[metric.id]),
+                          data=json.dumps({'geometry': geometry}), content_type='application/json')
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        assert [error['attr'] for error in res.data['errors']] == ['geometry']
+        assert geometry['type'] in res.data['errors'][0]['detail']
+
     def test_filled_times_respect_time_filter(self, client, tmp_path):
         metric = self.load(tmp_path, fill_value=0, aggregation=Aggregation.SUM)
         ingest(metric, tmp_path, [f'{utils.h3_index1},9'], time=utils.time2)
         before = (utils.time1 + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
         assert [x['value'] for x in aggregate(client, metric, time_before=before)['values']] == pytest.approx([0.7])
+
+    def test_time_range(self, client, tmp_path):
+        metric = self.load(tmp_path, aggregation=Aggregation.SUM)  # Time 1: 0.5 + 0.2
+        ingest(metric, tmp_path, [f'{CELLS[0]},0.1'], time=utils.time2)
+        after = utils.time2.strftime('%Y-%m-%dT%H:%M:%SZ')
+        values = aggregate(client, metric, time_after=after)['values']
+        assert [x['value'] for x in values] == pytest.approx([0.1])
+
+    @pytest.mark.parametrize('param', ['time_after', 'time_before'])
+    def test_invalid_time(self, client, tmp_path, param):
+        # An invalid time used to be ignored, returning the whole history
+        metric = self.load(tmp_path)
+        res = client.post(reverse('metrics:metric-values-aggregate-by-time', args=[metric.id]) + f'?{param}=not-a-date',
+                          data=json.dumps({'geometry': {'type': 'Polygon', 'coordinates': [
+                              [[-3.8, 40.3], [-3.6, 40.3], [-3.6, 40.5], [-3.8, 40.3]]]}}),
+                          content_type='application/json')
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        assert [error['attr'] for error in res.data['errors']] == ['time']
 
 
 @pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)

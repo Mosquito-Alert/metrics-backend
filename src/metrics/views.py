@@ -252,22 +252,11 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             h3_shape = geojson_to_h3_shape(geometry)
             h3_indexes = list(h3.polygon_to_cells(h3shape=h3_shape, res=metric.h3_resolution))
 
-            # Base queryset
-            qs = self.get_queryset().filter(metric_id=metric.id).filter_by_polygon(
+            # Base queryset, filtered by time (time_after, time_before in the query string; a 400 if invalid)
+            qs = self.filter_queryset(self.get_queryset()).filter(metric_id=metric.id).filter_by_polygon(
                 geometry,
                 resolution=metric.h3_resolution
             )
-
-            # TODO: If req_serialzer.validate_date['time_FROM'] then qs = qs.filter(time__gte)
-            # If req_serialzer.validate_date['time_TO'] then qs = qs.filter(time__lte)
-            # TODO: Remove the following lines filterset
-            # Apply filters
-            filterset = filters.MetricValueTimeRangeFilter(
-                request.query_params,
-                queryset=qs
-            )
-            if filterset.is_valid():
-                qs = filterset.qs
 
             # Aggregate by time
             times = None

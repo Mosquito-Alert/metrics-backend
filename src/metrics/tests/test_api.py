@@ -196,6 +196,47 @@ class TestMetricValueListView:
         for res_i in res.data['results']:
             assert res_i in serialized.data
 
+    def test_retrieve_metric_value_list_filter_by_lat_long_number_of_queries(self, metric_values, client, connections):
+        """
+        The resolution for lat and lng is taken from the metric already loaded by the view, without another query.
+        """
+        lat, lng = h3.cell_to_latlng(utils.h3_index1)
+        res = client.get(get_metric_values_url(metric_values[0].metric.id), {'lat': lat, 'lng': lng})
+
+        assert res.status_code == status.HTTP_200_OK
+        # One query for results, one for checking the existence of metric and one for the count
+        assert len(connections['clickhouse'].queries + connections['default'].queries) == 3
+
+    @pytest.mark.parametrize('params, attr', [
+        ({'lat': 200, 'lng': 2}, 'lat'),
+        ({'lat': -90.1, 'lng': 2}, 'lat'),
+        ({'lat': 95, 'lng': 2}, 'lat'),
+        ({'lat': 41, 'lng': 200}, 'lng'),
+        ({'lat': 41, 'lng': -180.1}, 'lng'),
+        ({'lat': 'north', 'lng': 2}, 'lat'),
+        ({'lat': 41}, 'lng'),
+        ({'lng': 2}, 'lat'),
+        ({'lat': 41, 'lng': 2, 'h3_index': utils.h3_index1}, 'h3_index'),
+    ])
+    def test_retrieve_metric_value_list_invalid_lat_long(self, metric_values, client, params, attr):
+        """
+        Invalid, incomplete or conflicting points are rejected, instead of giving a 500 or being ignored.
+        """
+        res = client.get(get_metric_values_url(metric_values[0].metric.id), params)
+
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        assert [error['attr'] for error in res.data['errors']] == [attr]
+
+    @pytest.mark.parametrize('lat, lng', [(90, 180), (-90, -180), (0, 0)])
+    def test_retrieve_metric_value_list_lat_long_limits(self, metric_values, client, lat, lng):
+        """
+        The limits of lat and lng, and zero, are valid points.
+        """
+        res = client.get(get_metric_values_url(metric_values[0].metric.id), {'lat': lat, 'lng': lng})
+
+        assert res.status_code == status.HTTP_200_OK
+        assert res.data['count'] == 0
+
     def test_retrieve_metric_value_metric_not_found(self, client):
         """
         Test the retrieval of a MetricValue instance that does not exist.

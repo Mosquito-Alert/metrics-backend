@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timezone
 
 from dateutil import parser
+from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.db import transaction
 from django.db.models import Max
 from rest_framework import serializers
@@ -98,7 +99,12 @@ class GeoJSONModelSerializer(serializers.Serializer):
         }
     }
     geometry = GeometryField()
-    # TODO: Filter by time in the body
+
+    def validate_geometry(self, value):
+        # Only areas have cells: other types (e.g. a Point) give a validation error
+        if not isinstance(value, (Polygon, MultiPolygon)):
+            raise ValidationError(f'The geometry must be a Polygon or a MultiPolygon, not a {value.geom_type}.')
+        return value
 
     class Meta:
         fields = ['geometry']

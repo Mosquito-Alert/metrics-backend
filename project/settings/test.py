@@ -15,11 +15,8 @@ DATABASES['default']['PASSWORD'] = os.environ.get(
     'POSTGRES_PASSWORD',
     'insecure_password_for_local_development')  # noqa: F405
 
-DATABASES['clickhouse']['OPTIONS'] = {
-    "settings": {
-        "mutation_sync": 1
-    }
-}
+# Make ClickHouse mutations (ALTER ... UPDATE/DELETE) finish before returning, so tests see their result at once
+DATABASES['clickhouse']['OPTIONS']['settings']['mutation_sync'] = 1  # noqa: F405
 
 # * CORS & HOSTS
 # ------------------------------------------------------------------------------

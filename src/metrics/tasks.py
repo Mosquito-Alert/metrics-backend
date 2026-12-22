@@ -376,7 +376,8 @@ def create_metric_snapshot(file_path: str, version_id: int):
 
     inserted = False
     try:
-        # The earlier loads of the metric that died without finishing (not this one, even if it waited long in the queue)
+        # The earlier loads of the metric that died without finishing
+        # (not this one, even if it waited long in the queue)
         fail_stale_metric_versions(metric_id=metric.id, exclude_version_id=version.id)
 
         try:

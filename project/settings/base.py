@@ -98,6 +98,13 @@ DATABASES = {
         'NAME': os.environ.get('CLICKHOUSE_DB', 'metrics'),
         'USER': os.environ.get('CLICKHOUSE_USER', 'metrics_user'),
         'PASSWORD': os.environ.get('CLICKHOUSE_PASSWORD', 'insecure_password_for_local_development'),
+        'OPTIONS': {
+            'settings': {
+                # Queries can filter by long lists of values (e.g. H3 cells), written in the query itself. The
+                # default, 256 KiB, only fits 13,794 cells; 10 MB fits more than METRICS_MAX_REGION_CELLS.
+                'max_query_size': 10 * 1024 * 1024,
+            },
+        },
     }
 }
 DATABASE_ROUTERS = ['project.dbrouters.ClickHouseRouter']
@@ -140,6 +147,9 @@ METRICS_SNAPSHOT_MAX_LOSS = float(os.getenv('METRICS_SNAPSHOT_MAX_LOSS', '0.01')
 # Hours after which a snapshot still loading is considered stuck (its task died, e.g. the worker ran out of memory):
 # it is marked as failed and its values are deleted. A snapshot of millions of values loads in a few minutes.
 METRICS_SNAPSHOT_STALE_HOURS = float(os.getenv('METRICS_SNAPSHOT_STALE_HOURS', '6'))
+# Maximum number of H3 cells that a region (a geometry sent to the API) can have. 200,000 cells take about 2 s for
+# ClickHouse to parse, and cover about 7 million km² at resolution 6.
+METRICS_MAX_REGION_CELLS = int(os.getenv('METRICS_MAX_REGION_CELLS', '200000'))
 
 
 # * URLS

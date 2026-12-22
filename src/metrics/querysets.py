@@ -1,9 +1,5 @@
 from django.db.models import Aggregate, Avg, Count, FloatField, Sum
 from rest_framework.generics import QuerySet
-import h3
-
-
-from src.utils.geo import geojson_to_h3_shape
 
 # Separator between the group code and the metric code in a metric key
 KEY_SEPARATOR = '.'
@@ -66,13 +62,6 @@ class MetricValueQuerySet(QuerySet):
         The values of a metric that are served: those of its active version.
         """
         return self.filter(metric_id=metric.id, version=metric.active_version)
-
-    def filter_by_polygon(self, geometry: dict, resolution: int):
-        h3_shape = geojson_to_h3_shape(geometry)
-
-        h3_indexes = h3.polygon_to_cells(h3shape=h3_shape, res=resolution)
-
-        return self.filter(h3_index__in=h3_indexes)
 
     def aggregate_by_time(self, metric, n_cells: int, times=None):
         """

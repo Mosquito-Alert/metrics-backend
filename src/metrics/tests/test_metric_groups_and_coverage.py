@@ -283,6 +283,33 @@ class TestAggregation:
         assert [error['attr'] for error in res.data['errors']] == ['geometry']
         assert geometry['type'] in res.data['errors'][0]['detail']
 
+    def test_big_region(self, client, tmp_path):
+        # More cells than the default max_query_size of ClickHouse (256 KiB) fits: 13,794
+        metric = self.load(tmp_path, aggregation=Aggregation.SUM)
+        lat, lng = h3.cell_to_latlng(CENTER)
+        d_lat, d_lng = 3.5, 4
+        geometry = {'type': 'Polygon', 'coordinates': [[
+            [lng - d_lng, lat - d_lat], [lng + d_lng, lat - d_lat], [lng + d_lng, lat + d_lat],
+            [lng - d_lng, lat + d_lat], [lng - d_lng, lat - d_lat]]]}
+        res = client.post(reverse('metrics:metric-values-aggregate-by-time', args=[metric.id]),
+                          data=json.dumps({'geometry': geometry}), content_type='application/json')
+        assert res.status_code == status.HTTP_200_OK, res.data
+        assert len(res.data['h3_indexes']) > 13_794
+        assert [x['value'] for x in res.data['values']] == pytest.approx([0.7])
+
+    def test_too_many_cells(self, client, tmp_path, settings):
+        settings.METRICS_MAX_REGION_CELLS = 5
+        metric = self.load(tmp_path)
+        lat, lng = h3.cell_to_latlng(CENTER)
+        d = 0.2
+        geometry = {'type': 'Polygon', 'coordinates': [[
+            [lng - d, lat - d], [lng + d, lat - d], [lng + d, lat + d], [lng - d, lat + d], [lng - d, lat - d]]]}
+        res = client.post(reverse('metrics:metric-values-aggregate-by-time', args=[metric.id]),
+                          data=json.dumps({'geometry': geometry}), content_type='application/json')
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        assert [error['attr'] for error in res.data['errors']] == ['geometry']
+        assert 'the maximum is 5' in res.data['errors'][0]['detail']
+
     def test_filled_times_respect_time_filter(self, client, tmp_path):
         metric = self.load(tmp_path, fill_value=0, aggregation=Aggregation.SUM)
         ingest(metric, tmp_path, [f'{utils.h3_index1},9'], time=utils.time2)
@@ -350,7 +377,10 @@ class TestAggregationByCell:
         metric = self.load(tmp_path, aggregation=Aggregation.MEAN, fill_value=0)
         # A failed or ongoing upload (no cells yet) doesn't count as a time with data
         models.MetricTimeDimension.objects.create(
-            metric=metric, time=utils.time3 + timedelta(days=1), type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+            metric=metric,
+            time=utils.time3 + timedelta(days=1),
+            type=models.MetricTimeDimension.MetricValueType.REANALYSIS
+        )
         assert self.get(client, metric)[1] == pytest.approx(0.2 / 3)
 
     def test_only_the_active_version(self, client, tmp_path):

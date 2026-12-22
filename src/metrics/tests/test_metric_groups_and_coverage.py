@@ -377,7 +377,10 @@ class TestAggregationByCell:
         metric = self.load(tmp_path, aggregation=Aggregation.MEAN, fill_value=0)
         # A failed or ongoing upload (no cells yet) doesn't count as a time with data
         models.MetricTimeDimension.objects.create(
-            metric=metric, time=utils.time3 + timedelta(days=1), type=models.MetricTimeDimension.MetricValueType.REANALYSIS)
+            metric=metric,
+            time=utils.time3 + timedelta(days=1),
+            type=models.MetricTimeDimension.MetricValueType.REANALYSIS
+        )
         assert self.get(client, metric)[1] == pytest.approx(0.2 / 3)
 
     def test_only_the_active_version(self, client, tmp_path):

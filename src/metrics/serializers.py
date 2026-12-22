@@ -80,7 +80,8 @@ class MetricSerializer(ModelSerializer):
 
     class Meta:
         model = models.Metric
-        fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'active_version', 'active_version_label', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
+        fields = ['id', 'name', 'code', 'key', 'group', 'description', 'unit', 'active_version',
+                  'active_version_label', 'time_dimension_step', 'is_predictable', 'spatial_coverage',
                   'fill_value', 'aggregation', 'is_rasterized']
         read_only_fields = ['created_at', 'updated_at']
 

@@ -98,7 +98,6 @@ class GeoJSONModelSerializer(serializers.Serializer):
         }
     }
     geometry = GeometryField()
-    # TODO: Filter by time in the body
 
     class Meta:
         fields = ['geometry']

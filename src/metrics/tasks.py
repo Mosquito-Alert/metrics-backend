@@ -172,8 +172,9 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
     time_dimension.save()
 
     # --- Refresh predictions once all metrics are created ---
-    for metric_value in metrics_to_create:
-        metric_value.refresh_prediction()
+    if metric.is_predictable:
+        for metric_value in metrics_to_create:
+            metric_value.refresh_prediction()
 
     print(f"MetricValues created successfully for time {time}.")
 

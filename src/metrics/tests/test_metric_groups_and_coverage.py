@@ -190,6 +190,13 @@ class TestIngestion:
         metric = create_metric(spatial_coverage=Coverage.SPARSE, is_rasterized=is_rasterized)
         assert ingest(metric, tmp_path, [f'{CELLS[0]},1']).called is is_rasterized
 
+    @pytest.mark.parametrize('is_predictable', [True, False])
+    def test_prediction_only_for_predictable_metrics(self, tmp_path, is_predictable):
+        metric = create_metric(spatial_coverage=Coverage.SPARSE, is_predictable=is_predictable)
+        with patch.object(models.MetricValue, 'refresh_prediction') as refresh_prediction:
+            ingest(metric, tmp_path, [f'{CELLS[0]},1', f'{CELLS[1]},2'])
+        assert refresh_prediction.call_count == (2 if is_predictable else 0)
+
 
 @pytest.mark.django_db(databases=['default', 'clickhouse'], transaction=True)
 class TestAggregation:

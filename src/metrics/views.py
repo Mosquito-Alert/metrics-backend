@@ -1,6 +1,5 @@
 
 
-import h3
 from drf_spectacular.utils import (OpenApiParameter, OpenApiResponse,
                                    extend_schema, inline_serializer)
 from rest_framework import serializers as drf_serializers
@@ -21,7 +20,6 @@ from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension,
                                 MetricVersion)
 from src.metrics.querysets import combine_values
 from src.metrics.tasks import snapshot_loading_message
-from src.utils.geo import geojson_to_h3_shape
 
 
 class Conflict(APIException):
@@ -235,7 +233,8 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             The geometry (Polygon or MultiPolygon) goes in the request body, as GeoJSON. The response lists the cells
             of the region ("h3_indexes") and the values, ordered by time ("time_after", "time_before"; the whole history
             by default). If the metric has a fill value, the cells of the region without a value at a time take it,
-            and times with data elsewhere but none in the region are included.\n
+            and times with data elsewhere but none in the region are included. Regions with too many cells (200,000 by
+            default, about 7 million km² at resolution 6) are rejected.\n
 
             For the opposite (one value per cell over a time range, e.g. for a map), see aggregate_by_cell.\n
             """
@@ -243,20 +242,14 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             # Validate that metric exists
             metric = self.get_metric()
 
-            # Validate geometry
-            req_serializer = serializers.GeoJSONModelSerializer(data=request.data)
+            # Validate geometry, and get its cells
+            req_serializer = serializers.GeoJSONModelSerializer(
+                data=request.data, context=self.get_serializer_context())
             req_serializer.is_valid(raise_exception=True)
-            geometry = req_serializer.validated_data['geometry']
-
-            # Compute H3 indexes
-            h3_shape = geojson_to_h3_shape(geometry)
-            h3_indexes = list(h3.polygon_to_cells(h3shape=h3_shape, res=metric.h3_resolution))
+            h3_indexes = req_serializer.validated_data['h3_indexes']
 
             # Base queryset, filtered by time (time_after, time_before in the query string; a 400 if invalid)
-            qs = self.filter_queryset(self.get_queryset()).filter(metric_id=metric.id).filter_by_polygon(
-                geometry,
-                resolution=metric.h3_resolution
-            )
+            qs = self.filter_queryset(self.get_queryset()).filter(metric_id=metric.id, h3_index__in=h3_indexes)
 
             # Aggregate by time
             times = None

@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timezone
 
 from dateutil import parser
+from django.conf import settings
 from django.contrib.gis.geos import MultiPolygon, Polygon
 from django.db import transaction
 from django.db.models import Max
@@ -14,6 +15,7 @@ from rest_framework_gis.fields import GeometryField
 
 from src.metrics.tasks import create_metric_snapshot, create_metric_values
 from src.utils.datetime import clean_time_field
+from src.utils.geo import TooManyCells, geometry_to_cells
 
 from . import models
 
@@ -105,6 +107,17 @@ class GeoJSONModelSerializer(serializers.Serializer):
         if not isinstance(value, (Polygon, MultiPolygon)):
             raise ValidationError(f'The geometry must be a Polygon or a MultiPolygon, not a {value.geom_type}.')
         return value
+
+    def validate(self, attrs):
+        """
+        Adds the cells of the region ("h3_indexes"), at the resolution of the metric of the context.
+        """
+        try:
+            attrs['h3_indexes'] = geometry_to_cells(
+                attrs['geometry'], self.context['metric'].h3_resolution, settings.METRICS_MAX_REGION_CELLS)
+        except TooManyCells as e:
+            raise ValidationError({'geometry': str(e)})
+        return attrs
 
     class Meta:
         fields = ['geometry']

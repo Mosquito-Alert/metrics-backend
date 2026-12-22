@@ -61,9 +61,6 @@ class MetricValueManager(Manager):
 
         return result
 
-    def filter_by_polygon(self, *args, **kwargs):
-        return self.get_queryset().filter_by_polygon(*args, **kwargs)
-
     def for_metric(self, metric):
         return self.get_queryset().for_metric(metric)
 

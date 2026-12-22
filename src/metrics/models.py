@@ -502,11 +502,8 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
         null=False, blank=True,
         max_bytes=15,
         verbose_name=_('H3 Index'),
-        help_text=_(
-            'The H3 index of the metric value boundary, used for spatial queries. '
-            'This is stored as a bigInt to avoid issues with large indices, '
-            'so it should be converted to/from hex strings if necessary.'
-        ),
+        help_text=_('The H3 index of the cell, as a hexadecimal string (e.g. "86394461fffffff"), at the resolution '
+                    'of the metric.'),
     )
     time = clickhouse_models.DateTimeField(
         null=False, blank=True,

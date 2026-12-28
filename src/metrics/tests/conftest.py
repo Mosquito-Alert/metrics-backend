@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.core.cache import cache
 from django.db import reset_queries, connection as db_connection, connections as db_connections
 import pytest
 
@@ -160,3 +161,9 @@ def s3_deletes():
     client.get_paginator.return_value.paginate.return_value = []
     with patch('src.metrics.storage.s3_client', client):
         yield client
+
+
+@pytest.fixture(autouse=True)
+def clear_cache():
+    """The request rates of the aggregations count in the cache: each test starts with none."""
+    cache.clear()

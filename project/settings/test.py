@@ -18,6 +18,12 @@ DATABASES['default']['PASSWORD'] = os.environ.get(
 # Make ClickHouse mutations (ALTER ... UPDATE/DELETE) finish before returning, so tests see their result at once
 DATABASES['clickhouse']['OPTIONS']['settings']['mutation_sync'] = 1  # noqa: F405
 
+# * CACHES
+# ------------------------------------------------------------------------------
+# In memory, so the tests don't share the request counts with the Redis of local development (cleared before each
+# test in src/conftest.py)
+CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+
 # * CORS & HOSTS
 # ------------------------------------------------------------------------------
 CORS_ALLOWED_ORIGINS = os.environ.get(

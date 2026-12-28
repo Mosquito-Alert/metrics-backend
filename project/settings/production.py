@@ -20,6 +20,10 @@ SESSION_COOKIE_SECURE = True
 # https://docs.djangoproject.com/en/dev/ref/settings/#csrf-cookie-secure
 CSRF_COOKIE_SECURE = True
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+# The proxies in front of the app (the Nginx of the host, then the one of the compose), which both append to
+# X-Forwarded-For. The client's IP, for the request rates, is the one before them: a client that sends its own
+# X-Forwarded-For can't change it.
+REST_FRAMEWORK['NUM_PROXIES'] = int(os.getenv('NUM_PROXIES', '2'))  # noqa: F405
 
 # * CORS & HOSTS
 # ------------------------------------------------------------------------------

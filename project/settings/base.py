@@ -229,7 +229,12 @@ REST_FRAMEWORK = {
     'DEFAULT_FILTER_BACKENDS': [
         'django_filters.rest_framework.DjangoFilterBackend',
     ],
-    "EXCEPTION_HANDLER": "drf_standardized_errors.handler.exception_handler"
+    "EXCEPTION_HANDLER": "drf_standardized_errors.handler.exception_handler",
+    # Views with throttle_scope 'costly' are expensive to run and open to anyone: each client (user with a token, or
+    # else IP) has this rate on each of them (src/utils/throttling.py). A client over it gets a 429.
+    'DEFAULT_THROTTLE_RATES': {
+        'costly': os.getenv('COSTLY_REQUEST_RATE', '60/min'),
+    },
 }
 
 # Spectacular settings

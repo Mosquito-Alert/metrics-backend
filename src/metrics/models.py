@@ -711,8 +711,8 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
             # Changing the partition key requires rebuilding the table (see migration 0003_metric_versions).
             partition_by=['metric_id', toYear('time')],
 
-            # h3_index bloom filter (indexes): a skip index. It lets the queries that filter by a set of cells skip the
-            # granules (blocks of index_granularity rows) holding none of them, where the primary key alone cannot.
+            # Index granularity: the rows of a granule, the block that the primary key and the skip indexes select or
+            # skip (the ClickHouse default is 8192).
             index_granularity=4096,
 
             # Compression codecs (migration 0006, since django-clickhouse-backend can't declare them): ZSTD(2) in id,
@@ -724,6 +724,7 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
             # - metric_id is constant in a part, and version almost, so LZ4 already makes them almost nothing (ZSTD
             #   doesn't improve them). The prediction columns are null for now.
             # We used level ZSTD(2) because ZSTD(3) compresses the same as ZSTD(2), and is slower to write.
+            # A table rebuild (as in migration 0003) must declare the codecs again.
         )
         constraints = [
             models.CheckConstraint(
@@ -732,6 +733,8 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
             )
         ]
         ordering = ['metric_id', 'h3_index', '-time']
+        # h3_index bloom filter: a skip index. It lets the queries that filter by a set of cells skip the granules
+        # (blocks of index_granularity rows) holding none of them, where the primary key alone cannot.
         indexes = [
             clickhouse_models.Index(
                 fields=['h3_index'],

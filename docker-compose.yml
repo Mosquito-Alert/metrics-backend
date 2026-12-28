@@ -46,7 +46,7 @@ services:
       - storage_data:/data
 
   api: &api
-    image: ghcr.io/mosquito-alert/metrics-backend:2.0.8
+    image: ghcr.io/mosquito-alert/metrics-backend:2.1.0
     container_name: metrics-api
     restart: unless-stopped  # also worker and worker_flower, which inherit it
     hostname: api

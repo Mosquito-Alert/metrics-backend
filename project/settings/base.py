@@ -241,7 +241,7 @@ REST_FRAMEWORK = {
 SPECTACULAR_SETTINGS = {
     'TITLE': 'Metrics API',
     'DESCRIPTION': 'API for the Metrics of the Mosquito Alert project',
-    'VERSION': '2.0.0',
+    'VERSION': '2.1.0',
     'CONTACT': {
         "name": "Developers",
         "email": "it@mosquitoalert.com",

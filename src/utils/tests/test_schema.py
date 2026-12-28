@@ -34,7 +34,8 @@ def test_task_status_response():
     response = schema['paths']['/tasks/{id}/status/']['get']['responses']['200']
     assert response['content']['application/json']['schema'] == {'$ref': '#/components/schemas/TaskStatus'}
     assert set(schema['components']['schemas']['TaskStatus']['properties']) == {
-        'task_id', 'status', 'ready', 'successful'}
+        'task_id', 'status', 'ready', 'successful', 'result', 'error'}
+    assert set(schema['components']['schemas']['TaskError']['properties']) == {'type', 'detail'}
 
 
 def test_geometry_is_a_polygon_or_multipolygon():

@@ -190,6 +190,30 @@ class TestIngestion:
         metric = create_metric(spatial_coverage=Coverage.SPARSE, is_rasterized=is_rasterized)
         assert ingest(metric, tmp_path, [f'{CELLS[0]},1']).called is is_rasterized
 
+    @pytest.mark.parametrize('is_rasterized', [True, False])
+    def test_result(self, tmp_path, is_rasterized):
+        metric = create_metric(spatial_coverage=Coverage.SPARSE, is_rasterized=is_rasterized)
+        path = tmp_path / 'values.csv'
+        path.write_text(f'h3_index,value\n{CELLS[0]},1\n{CELLS[1]},2\n')
+        with patch.object(tasks.rasterize_cells_for_time_dimension, 'delay') as rasterize:
+            rasterize.return_value.id = 'raster-task'
+            result = tasks.create_metric_values(
+                file_path=str(path), time=utils.time1,
+                type=models.MetricTimeDimension.MetricValueType.FORECAST, metric_id=metric.id)
+        assert result == {
+            'time': '2025-01-01T00:00:00+00:00',
+            'type': 'forecast',
+            'values': 2,
+            'raster_task_id': 'raster-task' if is_rasterized else None,
+        }
+
+    def test_errors_list_at_most_100_items(self, tmp_path):
+        metric = create_metric(spatial_coverage=Coverage.SPARSE)
+        rows = [f'notacell{i:03},1' for i in range(150)]
+        with pytest.raises(ValidationError) as error:
+            ingest(metric, tmp_path, rows)
+        assert error.value.detail['invalid_h3_index'] == [f'notacell{i:03}' for i in range(100)] + ['... and 50 more']
+
     @pytest.mark.parametrize('is_predictable', [True, False])
     def test_prediction_only_for_predictable_metrics(self, tmp_path, is_predictable):
         metric = create_metric(spatial_coverage=Coverage.SPARSE, is_predictable=is_predictable)

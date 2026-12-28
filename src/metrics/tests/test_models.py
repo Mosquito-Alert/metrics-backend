@@ -123,6 +123,24 @@ class TestMetricValue:
         assert sorting_key == 'metric_id, h3_index, time, version'
         assert primary_key == 'metric_id, h3_index, time'
 
+    @pytest.mark.django_db(databases=['clickhouse'])
+    def test_metric_value_compression_codecs(self):
+        """
+        The codecs of migration 0006 (see MetricValue.Meta). The model can't declare them, so only this test does.
+        """
+        from django.db import connections
+        with connections['clickhouse'].cursor() as cursor:
+            cursor.execute(
+                'SELECT name, compression_codec FROM system.columns '
+                'WHERE database = currentDatabase() AND table = %s', [MetricValue._meta.db_table])
+            codecs = dict(cursor.fetchall())
+        assert {name: codec for name, codec in codecs.items() if codec} == {
+            'id': 'CODEC(Delta(8), ZSTD(2))',
+            'time': 'CODEC(Delta(4), ZSTD(2))',
+            'h3_index': 'CODEC(ZSTD(2))',
+            'value': 'CODEC(ZSTD(2))',
+        }
+
     def test_metric_value_cannot_create_without_existing_dimensions(self, metrics):
         """
         Test the behavior of validation error when trying to create metric without creations the dimensions first.

@@ -4,6 +4,7 @@ services:
   db:
     image: postgres:15.7
     container_name: metrics-db
+    restart: unless-stopped
     hostname: db
     volumes:
       - metrics-db_data:/var/lib/postgresql/data
@@ -14,6 +15,7 @@ services:
   olap:
     image: clickhouse/clickhouse-server:25.6
     container_name: metrics-olap
+    restart: unless-stopped
     hostname: olap
     volumes:
       - metrics-olap_data:/var/lib/clickhouse
@@ -24,6 +26,7 @@ services:
   redis:
     image: redis:7.0.15
     container_name: metrics-redis
+    restart: unless-stopped
     hostname: redis
     volumes:
       - metrics-redis_data:/data
@@ -33,6 +36,7 @@ services:
   storage:
     image: rustfs/rustfs:1.0.4
     container_name: metrics-storage
+    restart: unless-stopped
     hostname: metrics-storage
     ports:
       - "127.0.0.1:9011:9001" # Web console
@@ -44,6 +48,7 @@ services:
   api: &api
     image: ghcr.io/mosquito-alert/metrics-backend:2.0.8
     container_name: metrics-api
+    restart: unless-stopped  # also worker and worker_flower, which inherit it
     hostname: api
     volumes:
       - ./static:/usr/app/static
@@ -96,7 +101,7 @@ services:
     container_name: metrics-create-buckets
     hostname: metrics-create-buckets
     ports: []
-    restart: "no"
+    restart: "no"  # it runs once and exits
     command: python manage.py create_bucket
     healthcheck:
       disable: true
@@ -106,6 +111,7 @@ services:
   nginx:
     image: nginx:1.27
     container_name: metrics-nginx
+    restart: unless-stopped
     hostname: nginx
     ports:
       - "127.0.0.1:8072:80"     # the host nginx proxies /api/v2/ here

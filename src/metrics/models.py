@@ -488,10 +488,7 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
     """
     Model to store the raw and predicted values of a metric.
     """
-    # TODO: Apply compression to the table (custom migration)
-    # NOTE: Compresion ZSTD allows to reduce the storage that the MetricValue table uses.
-    # The higher the level, the better the compression, but the slower the writes.
-    # Values over 3 don't provide significant improvements in compression. Value 2 is a good compromise.
+    # The compression codecs of the columns are in the Meta comment.
     metric_id = clickhouse_models.Int64Field(
         null=False, blank=False,
         verbose_name=_('Metric ID'),
@@ -688,36 +685,45 @@ class MetricValue(clickhouse_models.ClickhouseModel, LifecycleModelMixin):
     class Meta:
         # How the table is laid out on disk. ClickHouse stores it as immutable data parts, sorted by the sorting key
         # (order_by) and grouped by the partition key (partition_by). It never merges parts of different partitions.
-        #
-        # - Primary key (metric_id, h3_index, time): the sparse index used to skip data in queries. Every query filters
-        #   by metric_id first, then by cell and/or time. It must be a prefix of the sorting key.
-        # - Sorting key (+ version): a ReplacingMergeTree collapses rows with the same sorting key on merge. With the
-        #   version in it, the rows of a snapshot being loaded never replace the rows of the active version of the
-        #   same cell and time; the old version is removed afterwards with a lightweight delete
-        #   (MetricValueManager.lightweight_delete).
-        # - Partition key (metric_id, year): values are always written, replaced and deleted one metric at a time.
-        #   With metric_id in the partition key, a data part never holds rows of two metrics, so deleting or replacing
-        #   the values of a metric (and the merges that later free the deleted rows) never rewrites the parts of
-        #   another metric. Partitions could also be dropped per metric in the future (e.g. when a metric is deleted).
-        #   The time part is a year because the number of partitions is the number of metrics times the number of
-        #   periods, and ClickHouse recommends coarse partitions: with thousands of them, inserts, merges and server
-        #   startup slow down. A year adds a single partition per metric and year. A finer period (e.g. a month)
-        #   would multiply the partitions (12 per metric and year), and split small metrics (a few thousand values
-        #   per period) into many tiny parts that never merge together, as merges never cross partitions: worse
-        #   compression and more files per query. Its only gain is that queries over a short time range could skip
-        #   more data by partition, which does not make up for those costs. A year of the largest metric (RM0, ~1B
-        #   rows) is still a reasonable partition size.
-        #   Changing the partition key requires rebuilding the table (see migration 0003_metric_versions).
-        # - h3_index bloom filter (indexes): a skip index. It lets the queries that filter by a set of cells skip the
-        #   granules (blocks of index_granularity rows) holding none of them, where the primary key alone cannot.
+
         engine = clickhouse_models.ReplacingMergeTree(
+            # Primary key (metric_id, h3_index, time): the sparse index used to skip data in queries. Every query
+            # filters by metric_id first, then by cell and/or time. It must be a prefix of the sorting key.
             primary_key=['metric_id', 'h3_index', 'time'],
+
+            # Sorting key (+ version): a ReplacingMergeTree collapses rows with the same sorting key on merge. With
+            # the version in it, the rows of a snapshot being loaded never replace the rows of the active version of the
+            # same cell and time; the old version is removed afterwards with a lightweight delete.
             order_by=['metric_id', 'h3_index', 'time', 'version'],
+
+            # Partition key (metric_id, year): values are always written, replaced and deleted one metric at a time.
+            # With metric_id in the partition key, a data part never holds rows of two metrics, so deleting or replacing
+            # the values of a metric (and the merges that later free the deleted rows) never rewrites the parts of
+            # another metric. Partitions could also be dropped per metric (e.g. when a metric is deleted).
+            # The time part is a year because the number of partitions is the number of metrics times the number of
+            # periods, and ClickHouse recommends coarse partitions: with thousands of them, inserts, merges and server
+            # startup slow down. A year adds a single partition per metric and year. A finer period (e.g. a month)
+            # would multiply the partitions (12 per metric and year), and split small metrics (a few thousand values
+            # per period) into many tiny parts that never merge together, as merges never cross partitions: worse
+            # compression and more files per query. Its only gain is that queries over a short time range could skip
+            # more data by partition, which does not make up for those costs. A year of the largest metric (RM0, ~1B
+            # rows) is still a reasonable partition size.
+            # Changing the partition key requires rebuilding the table (see migration 0003_metric_versions).
             partition_by=['metric_id', toYear('time')],
+
+            # h3_index bloom filter (indexes): a skip index. It lets the queries that filter by a set of cells skip the
+            # granules (blocks of index_granularity rows) holding none of them, where the primary key alone cannot.
             index_granularity=4096,
-            # TODO: Think about add TTL in the future. Either remove data or move it to a different table.
-            # Note: For that, use a custom migration since it is not supported by django-clickhouse-backend for now:
-            # https://github.com/jayvynl/django-clickhouse-backend/issues/116
+
+            # Compression codecs (migration 0006, since django-clickhouse-backend can't declare them): ZSTD(2) in id,
+            # time, h3_index and value, and Delta before it in id and time. The other columns keep the default (LZ4).
+            # - id is almost random in the sorting order, and took most of the table with LZ4; Delta fixes it.
+            # - time increases by one step from row to row of a cell, so Delta leaves almost only zeros.
+            # - h3_index repeats in each row of a cell, and its neighbours share most of their characters.
+            # - value is what is left: most of the table. The floating point codecs (Gorilla, FPC) don't improve it.
+            # - metric_id is constant in a part, and version almost, so LZ4 already makes them almost nothing (ZSTD
+            #   doesn't improve them). The prediction columns are null for now.
+            # We used level ZSTD(2) because ZSTD(3) compresses the same as ZSTD(2), and is slower to write.
         )
         constraints = [
             models.CheckConstraint(

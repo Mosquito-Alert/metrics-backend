@@ -21,7 +21,7 @@ DATABASES['clickhouse']['OPTIONS']['settings']['mutation_sync'] = 1  # noqa: F40
 # * CACHES
 # ------------------------------------------------------------------------------
 # In memory, so the tests don't share the request counts with the Redis of local development (cleared before each
-# test in src/conftest.py)
+# test in src/metrics/tests/conftest.py)
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
 
 # * CORS & HOSTS

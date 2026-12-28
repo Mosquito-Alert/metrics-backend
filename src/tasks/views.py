@@ -3,6 +3,7 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import viewsets
 from rest_framework.authentication import TokenAuthentication
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -36,9 +37,25 @@ class TasksViewSet(viewsets.ViewSet):
         id = kwargs.get('id')
 
         result = AsyncResult(id, app=app)
+        successful = result.successful()
         return Response(TaskStatusSerializer({
             "task_id": id,
             "status": result.status,
             "ready": result.ready(),
-            "successful": result.successful(),
+            "successful": successful,
+            # Before it finishes, Celery keeps other things in result (e.g. the worker that started it)
+            "result": result.result if successful else None,
+            "error": task_error(result.result) if result.failed() else None,
         }).data)
+
+
+def task_error(exception) -> dict:
+    """
+    Why a task failed. Celery stores the exception of a failed task and rebuilds it: an APIException (e.g. a
+    ValidationError) keeps its detail, which its str() would show as ErrorDetail objects.
+    """
+    if isinstance(exception, APIException):
+        detail = exception.detail
+    else:
+        detail = str(exception)
+    return {"type": type(exception).__name__, "detail": detail}

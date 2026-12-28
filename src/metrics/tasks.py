@@ -1,3 +1,4 @@
+import heapq
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -27,6 +28,22 @@ def clean_file(file_path: str):
         os.remove(file_path)
 
 
+# The most items an error lists: a file can have millions of wrong cells, and the error is stored in Redis (the
+# task result), in MetricVersion.error and in the response of /tasks/{id}/status/.
+MAX_ERROR_ITEMS = 100
+
+
+def error_items(key: str, items) -> dict:
+    """
+    The first MAX_ERROR_ITEMS of the items (in order), and then how many more there are.
+    """
+    items = [str(x) for x in items]
+    first = heapq.nsmallest(MAX_ERROR_ITEMS, items)
+    if len(items) > MAX_ERROR_ITEMS:
+        first.append(f"... and {len(items) - MAX_ERROR_ITEMS} more")
+    return {key: first}
+
+
 def validate_cells(cells, metric: models.Metric):
     """
     Validates that the cells are valid H3 cells with the resolution of the metric.
@@ -38,7 +55,7 @@ def validate_cells(cells, metric: models.Metric):
         or h3.get_resolution(h3_index) != metric.h3_resolution
     ]
     if invalid:
-        raise ValidationError({"invalid_h3_index": invalid})
+        raise ValidationError(error_items("invalid_h3_index", invalid))
 
 
 def validate_sparse_cells(df: pd.DataFrame, metric: models.Metric):
@@ -49,7 +66,7 @@ def validate_sparse_cells(df: pd.DataFrame, metric: models.Metric):
 
     duplicated = df.loc[df["h3_index"].duplicated(), "h3_index"].unique()
     if len(duplicated):
-        raise ValidationError({"duplicated_h3_index": list(duplicated)})
+        raise ValidationError(error_items("duplicated_h3_index", duplicated))
 
 
 def read_metric_file(file_path: str) -> pd.DataFrame:
@@ -80,8 +97,8 @@ def validate_full_cells(h3_set: set, metric: models.Metric):
         raise ValidationError("No spatial dimensions found in DB for this metric.")
     if h3_set != db_h3:
         raise ValidationError({
-            "missing_in_db": list(h3_set - db_h3),
-            "extra_in_db": list(db_h3 - h3_set),
+            **error_items("missing_in_db", h3_set - db_h3),
+            **error_items("extra_in_db", db_h3 - h3_set),
         })
 
 
@@ -178,9 +195,18 @@ def create_metric_values(file_path: str, time: str, type: str, metric_id: int):
 
     print(f"MetricValues created successfully for time {time}.")
 
-    # TODO: Better to chain them when calling the first task. For that, see how to retrieve the task IDs.
+    # Queued here instead of chained to this task: a chain would fail the upload when only the raster failed, and the
+    # uploader would send the file again. The raster task has its own status, with its ID in this task's result.
+    raster_task_id = None
     if metric.is_rasterized:
-        rasterize_cells_for_time_dimension.delay(time_dimension.id)
+        raster_task_id = rasterize_cells_for_time_dimension.delay(time_dimension.id).id
+
+    return {
+        "time": time_dimension.time.isoformat(),
+        "type": models.MetricTimeDimension.MetricValueType(time_dimension.type).name.lower(),
+        "values": len(metrics_to_create),
+        "raster_task_id": raster_task_id,
+    }
 
 
 SNAPSHOT_COLUMNS = ["time", "h3_index", "value"]
@@ -215,9 +241,9 @@ def read_snapshot_file(file_path: str, metric: models.Metric) -> pd.DataFrame:
             future.append(raw)
         cleaned_times[raw] = clean_time_field(parsed, metric)
     if invalid:
-        raise ValidationError({"invalid_time": invalid})
+        raise ValidationError(error_items("invalid_time", invalid))
     if future:
-        raise ValidationError({"future_time": future})
+        raise ValidationError(error_items("future_time", future))
     df["time"] = pd.to_datetime(df["time"].map(cleaned_times), utc=True)
 
     validate_cells(df["h3_index"].unique(), metric)
@@ -249,12 +275,12 @@ def validate_snapshot_full_cells(df: pd.DataFrame, metric: models.Metric):
         raise ValidationError("No spatial dimensions found in DB for this metric.")
     extra = set(df["h3_index"].unique()) - db_h3
     if extra:
-        raise ValidationError({"missing_in_db": list(extra)})
+        raise ValidationError(error_items("missing_in_db", extra))
     # Without duplicates or extra cells, a time with as many cells as the metric has all of them
     counts = df.groupby("time").size()
     incomplete = counts[counts != len(db_h3)]
     if len(incomplete):
-        raise ValidationError({"incomplete_time": [str(x) for x in incomplete.index[:100]]})
+        raise ValidationError(error_items("incomplete_time", incomplete.index))
 
 
 def validate_snapshot_data_loss(df: pd.DataFrame, metric: models.Metric):

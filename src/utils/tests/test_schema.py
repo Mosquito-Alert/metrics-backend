@@ -52,3 +52,12 @@ def test_h3_index_is_a_hexadecimal_string():
     h3_index = schema['components']['schemas']['MetricValue']['properties']['h3_index']
     assert h3_index['type'] == 'string'
     assert 'hexadecimal' in h3_index['description'] and 'bigInt' not in h3_index['description']
+
+
+def test_aggregations_publish_the_rate_limit():
+    schema = SchemaGenerator().get_schema(public=True)
+
+    for path, method in [('/metrics/{id}/values/aggregate_by_time/', 'post'),
+                         ('/metrics/{id}/values/aggregate_by_cell/', 'get')]:
+        assert '429' in schema['paths'][path][method]['responses']
+    assert '429' not in schema['paths']['/metrics/{id}/values/']['get']['responses']

@@ -20,6 +20,13 @@ from src.metrics.models import (Metric, MetricGroup, MetricSpatialDimension,
                                 MetricVersion)
 from src.metrics.querysets import combine_values
 from src.metrics.tasks import snapshot_loading_message
+from src.utils.throttling import ActionRateThrottle
+
+
+TOO_MANY_REQUESTS = OpenApiResponse(
+    description='Too many requests of this client to this endpoint: the Retry-After header says how many seconds '
+                'to wait'
+)
 
 
 class Conflict(APIException):
@@ -82,6 +89,8 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         serializer_class = serializers.MetricValueSerializer
         permission_classes = [AllowAny]
         filterset_class = filters.MetricValueFilter
+        # Not limited; the aggregations set 'costly' (an action can only set the attributes of its view)
+        throttle_scope = None
 
         def get_queryset(self):
             queryset = super().get_queryset()
@@ -213,14 +222,18 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
                 200: OpenApiResponse(
                     description="The time series of the region",
                     response=serializers.MetricValueTimeSeriesSerializer,
-                )}
+                ),
+                429: TOO_MANY_REQUESTS,
+            }
         )
         @action(
             methods=['POST'],
             detail=False,
             url_path='aggregate_by_time',
             url_name='aggregate-by-time',
-            filterset_class=filters.MetricValueTimeRangeFilter
+            filterset_class=filters.MetricValueTimeRangeFilter,
+            throttle_classes=[ActionRateThrottle],
+            throttle_scope='costly',
         )
         def aggregate_by_time(self, request, *args, **kwargs):
             """
@@ -234,11 +247,11 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             of the region ("h3_indexes") and the values, ordered by time ("time_after", "time_before"; the whole history
             by default). If the metric has a fill value, the cells of the region without a value at a time take it,
             and times with data elsewhere but none in the region are included. Regions with too many cells (200,000 by
-            default, about 7 million km² at resolution 6) are rejected.\n
+            default, about 7 million km² at resolution 6) are rejected. Each client can call it a limited number of
+            times per minute (60 by default): beyond that, it gets a 429.\n
 
             For the opposite (one value per cell over a time range, e.g. for a map), see aggregate_by_cell.\n
             """
-            # TODO: Check permissions, maybe we don't want to allow any user to filter by geometry
             # Validate that metric exists
             metric = self.get_metric()
 
@@ -275,7 +288,10 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
 
         @extend_schema(
             operation_id='metrics_values_aggregate_by_cell',
-            responses={200: serializers.MetricValueCellAggregateSerializer(many=True)},
+            responses={
+                200: serializers.MetricValueCellAggregateSerializer(many=True),
+                429: TOO_MANY_REQUESTS,
+            },
         )
         @action(
             methods=['GET'],
@@ -284,6 +300,8 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             url_name='aggregate-by-cell',
             filterset_class=filters.MetricValueTimeRangeFilter,
             serializer_class=serializers.MetricValueCellAggregateSerializer,
+            throttle_classes=[ActionRateThrottle],
+            throttle_scope='costly',
         )
         def aggregate_by_cell(self, request, *args, **kwargs):
             """
@@ -296,7 +314,8 @@ class MetricViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
             Only cells with at least one value in the range are listed, ordered by H3 index. If the metric has a fill
             value, the times of the range without a value in a cell take it (a cell without any value has the fill
             value for the whole range); otherwise, only the times with a value are combined. Use "page_size=-1" to
-            get all the cells at once.\n
+            get all the cells at once. Each client can call it a limited number of times per minute (60 by default):
+            beyond that, it gets a 429.\n
 
 
             For the opposite (one value per time for a region, e.g. for a chart), see aggregate_by_time.\n
